@@ -1,0 +1,17 @@
+[package]
+name = "kproof-encode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Untrusted KASM IR, text parser/printer, and iced-x86 machine-code encoder targeting kproof-verify (#![forbid(unsafe_code)])."
+
+[dependencies]
+kproof-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+iced-x86 = { version = "=1.22.0", features = ["std", "code_asm", "encoder"] }

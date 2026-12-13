@@ -1,0 +1,25 @@
+include Cargo.toml
+include Cargo.lock
+include LICENSE
+include LICENSE-AGPL-3.0
+include COMMERCIAL-LICENSE.md
+include CLA.md
+include README.md
+include LANGUAGE.md
+include INVARIANTS.md
+include CONTRIBUTING.md
+include SPEC.md
+include SECURITY.md
+include COOKBOOK.md
+include CHANGELOG.md
+include pyproject.toml
+include setup.py
+
+recursive-include crates Cargo.toml *.rs *.h *.hpp *.kasm *.kp
+recursive-include python *.py *.c py.typed
+recursive-include examples/kernels *.kp *.kasm *.json
+
+prune target
+prune results
+prune .venv
+global-exclude *.pyc *.pyo __pycache__ *.pyd *.so *.dll *.dylib *.obj *.lib *.exp

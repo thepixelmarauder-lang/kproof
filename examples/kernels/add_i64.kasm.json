@@ -1,0 +1,25 @@
+{
+  "contract": {
+    "name": "add_i64",
+    "abi": "Win64",
+    "params": [
+      { "name": "a", "kind": { "type": "Scalar", "bits": 64 } },
+      { "name": "b", "kind": { "type": "Scalar", "bits": 64 } }
+    ],
+    "regions": [],
+    "returns": { "type": "Scalar", "bits": 64 }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        {
+          "op": "Lea64",
+          "dst": "rax",
+          "mem": { "base": "rcx", "index": ["rdx", 1], "disp": 0 }
+        },
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,332 @@
+name: Build Prebuilt Wheels (manylinux_2_28 + musllinux_1_2 + Windows amd64, Python 3.11-3.14)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  build-wheels-linux:
+    name: Linux manylinux_2_28_x86_64 (Python 3.11-3.14)
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64@sha256:abd77986c6958026d45b80ce7c02316cc27861391c8b2825fc618750834d1d6c # 2026.12.05-3
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain inside manylinux_2_28 container
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust TCB native FFI library against glibc 2.28
+        run: |
+          cargo build --locked --release -p kproof-ffi
+          ldd target/release/libkproof_ffi.so
+
+      - name: Build, auditwheel-repair & clean-venv smoke-test Python 3.11-3.14 wheels
+        run: |
+          set -euo pipefail
+          mkdir -p dist dist_raw
+          cat > /tmp/kproof_wheel_smoke.py <<'EOF'
+          import numpy as np
+          import kproof
+
+          d = kproof.doctor()
+          assert d["fast_c_ext"] is True, f"Missing _kproof_ext in wheel: {d}"
+          assert d["abi_version"] == kproof.EXPECTED_ABI_VERSION
+          assert kproof.pool_stats()["active_workers"] >= 1
+
+          @kproof.kernel
+          def saxpy(x: kproof.f32["n"], y: kproof.mut_f32["n"], a: float):
+              for i in range(len(x)):
+                  y[i] = a * x[i] + y[i]
+
+          @kproof.kernel
+          def gc_cnt(seq: kproof.u8["n"]) -> int:
+              acc = 0
+              for i in range(len(seq)):
+                  b = seq[i]
+                  if b == 67 or b == 71:
+                      acc = acc + 1
+              return acc
+
+          x = np.arange(1024, dtype=np.float32)
+          y = np.ones(1024, dtype=np.float32)
+          with saxpy:
+              saxpy(x, y, 2.5)
+          assert np.allclose(y, 2.5 * x + 1.0)
+          seq = np.array([65, 67, 71, 84] * 10000, dtype=np.uint8)
+          with gc_cnt:
+              assert int(gc_cnt(seq, parallel=True)) == 20000
+
+          # Cold f64 parallel reduce & C-vectorcall compact
+          kp_sum64 = "kernel sum64(x: f64[n], n: len) -> f64 { let mut s = 0.0; for i in 0..n { s = s + x[i]; } return s; }"
+          k64 = kproof.compile_untrusted(kp_sum64)
+          bundle64 = k64.export_bundle()
+          k64.close()
+          with kproof.load_bundle_json(bundle64, trust_sdk_meta=False) as k64_cold:
+              a64 = np.linspace(1.0, 2.0, 65536, dtype=np.float64)
+              got64 = k64_cold.run_parallel(x=a64, n=len(a64), workers=2, reduce="sum_f64")
+              assert abs(got64 - float(np.sum(a64))) <= 1e-6 * float(np.sum(a64))
+
+          kp_cmp = "kernel fcmp(x: f32[n], out: mut f32[n], n: len) -> u64 { for i in 0..n { if x[i] > 500.0 { emit(out, x[i]); } } }"
+          with kproof.compile_untrusted(kp_cmp) as kcmp:
+              cx = np.arange(65536, dtype=np.float32)
+              cout = np.zeros(65536, dtype=np.float32)
+              cnt = int(kcmp(cx, cout, 65536, parallel=True))
+              assert cnt == int(np.sum(cx > 500.0))
+
+          print("MANYLINUX WHEEL SMOKE TEST PASSED:", d["library_path"])
+          EOF
+
+          for PYTAG in cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314; do
+            PYBIN="/opt/python/${PYTAG}/bin/python"
+            if [ ! -x "$PYBIN" ]; then
+              echo "FATAL: expected $PYBIN in manylinux_2_28 image" >&2
+              exit 1
+            fi
+            echo "=== Building wheel for ${PYTAG} ($("$PYBIN" --version)) ==="
+            rm -rf build dist_raw/*
+            "$PYBIN" -m pip install --upgrade pip setuptools wheel
+            KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 \
+              "$PYBIN" -m pip wheel --no-build-isolation --no-deps -w dist_raw .
+            RAW_WHL=$(ls dist_raw/*.whl | head -n 1)
+            auditwheel show "$RAW_WHL"
+            auditwheel repair --plat manylinux_2_28_x86_64 -w dist "$RAW_WHL"
+
+            WHEEL_PATH=$(ls "$(pwd)"/dist/*-"${PYTAG}"-*.whl | head -n 1)
+            TEST_DIR=$(mktemp -d)
+            (
+              cd "$TEST_DIR"
+              "$PYBIN" -m venv .venv
+              VENV_PY="$TEST_DIR/.venv/bin/python"
+              "$VENV_PY" -m pip install --upgrade pip
+              "$VENV_PY" -m pip install "$WHEEL_PATH"
+              "$VENV_PY" -m kproof doctor
+              "$VENV_PY" -m kproof ulp
+              "$VENV_PY" /tmp/kproof_wheel_smoke.py
+            )
+            rm -rf "$TEST_DIR"
+          done
+          rm -f /tmp/kproof_wheel_smoke.py
+          ls -lh dist/
+
+      - name: Upload manylinux_2_28_x86_64 wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-wheels-linux-manylinux_2_28
+          path: dist/*.whl
+          retention-days: 14
+
+  build-wheels-musllinux:
+    name: Linux musllinux_1_2_x86_64 / Alpine (Python 3.11-3.14)
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/musllinux_1_2_x86_64@sha256:2454dbb78e7ce3bc46ecdaf503d16b54cf01b334b2b445e1d323d8b86be48894 # 2026.12.05-4
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain inside musllinux_1_2 container
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust TCB native FFI cdylib against musl 1.2
+        env:
+          RUSTFLAGS: "-C target-feature=-crt-static"
+        run: |
+          cargo build --locked --release -p kproof-ffi
+          ldd target/release/libkproof_ffi.so
+
+      - name: Build, auditwheel-repair & clean-venv smoke-test Python 3.11-3.14 musllinux wheels
+        run: |
+          set -euo pipefail
+          mkdir -p dist dist_raw
+          cat > /tmp/kproof_musl_smoke.py <<'EOF'
+          import numpy as np
+          import kproof
+
+          d = kproof.doctor()
+          assert d["fast_c_ext"] is True, f"Missing _kproof_ext in wheel: {d}"
+          assert d["abi_version"] == kproof.EXPECTED_ABI_VERSION
+          assert kproof.pool_stats()["active_workers"] >= 1
+
+          py_src = """
+          def newton_step(g: float, v: float) -> float:
+              return 0.5 * (g + v / g)
+
+          def approx_sqrt(x: f32["n"], out: mut_f32["n"]):
+              for i in range(len(x)):
+                  v = x[i]
+                  g = 1.0
+                  for _step in range(12):
+                      nxt = newton_step(g, v)
+                      if abs(nxt - g) < 1e-6:
+                          g = nxt
+                          break
+                      g = nxt
+                  out[i] = g
+          """
+          x = np.linspace(1.0, 4096.0, 2048, dtype=np.float32)
+          with kproof.compile_untrusted(py_src) as kern:
+              got = kern.run_new(x)
+          diag = kproof.diagnose(got, np.sqrt(x))
+          assert diag["ok"] is True and diag["max_ulp"] <= 4, diag
+          print("MUSLLINUX WHEEL SMOKE TEST PASSED:", d["library_path"])
+          EOF
+
+          for PYTAG in cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314; do
+            PYBIN="/opt/python/${PYTAG}/bin/python"
+            if [ ! -x "$PYBIN" ]; then
+              echo "FATAL: expected $PYBIN in musllinux_1_2 image" >&2
+              exit 1
+            fi
+            echo "=== Building musllinux wheel for ${PYTAG} ($("$PYBIN" --version)) ==="
+            rm -rf build dist_raw/*
+            "$PYBIN" -m pip install --upgrade pip "setuptools>=77.0" wheel
+            KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 \
+              "$PYBIN" -m pip wheel --no-build-isolation --no-deps -w dist_raw .
+            RAW_WHL=$(ls dist_raw/*.whl | head -n 1)
+            auditwheel show "$RAW_WHL"
+            auditwheel repair --plat musllinux_1_2_x86_64 -w dist "$RAW_WHL"
+
+            WHEEL_PATH=$(ls "$(pwd)"/dist/*-"${PYTAG}"-*.whl | head -n 1)
+            TEST_DIR=$(mktemp -d)
+            (
+              cd "$TEST_DIR"
+              "$PYBIN" -m venv .venv
+              VENV_PY="$TEST_DIR/.venv/bin/python"
+              "$VENV_PY" -m pip install --upgrade pip
+              "$VENV_PY" -m pip install "$WHEEL_PATH"
+              "$VENV_PY" -m kproof doctor
+              "$VENV_PY" /tmp/kproof_musl_smoke.py
+            )
+            rm -rf "$TEST_DIR"
+          done
+          rm -f /tmp/kproof_musl_smoke.py
+          ls -lh dist/
+
+      - name: Upload musllinux_1_2_x86_64 wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-wheels-linux-musllinux_1_2
+          path: dist/*.whl
+          retention-days: 14
+
+  build-wheels-windows:
+    name: Wheel Windows amd64 (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure Rust stable toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build Rust TCB native FFI library
+        run: cargo build --locked --release -p kproof-ffi
+
+      - name: Build self-contained Python wheel (bundling native TCB lib + _kproof_ext)
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip setuptools wheel numpy
+          KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 python -m pip wheel --no-build-isolation --no-deps -w dist .
+          ls -lh dist/
+
+      - name: Smoke-test wheel installation in clean isolated venv (zero repo access)
+        shell: bash
+        run: |
+          WHEEL_PATH=$(ls "$(pwd)"/dist/*.whl | head -n 1)
+          WHEEL_PATH=$(cygpath -w "$WHEEL_PATH")
+          TEST_DIR=$(mktemp -d)
+          cd "$TEST_DIR"
+          python -m venv .venv
+          PY="$TEST_DIR/.venv/Scripts/python.exe"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "$WHEEL_PATH"
+          "$PY" -m kproof doctor
+          "$PY" -m kproof ulp
+          cat > "$TEST_DIR/smoke.py" <<'EOF'
+          import numpy as np
+          import kproof
+
+          d = kproof.doctor()
+          assert d["fast_c_ext"] is True, f"Missing _kproof_ext in wheel: {d}"
+          assert d["abi_version"] == kproof.EXPECTED_ABI_VERSION
+          assert kproof.pool_stats()["active_workers"] >= 1
+
+          @kproof.kernel
+          def saxpy(x: kproof.f32["n"], y: kproof.mut_f32["n"], a: float):
+              for i in range(len(x)):
+                  y[i] = a * x[i] + y[i]
+
+          @kproof.kernel
+          def gc_cnt(seq: kproof.u8["n"]) -> int:
+              acc = 0
+              for i in range(len(seq)):
+                  b = seq[i]
+                  if b == 67 or b == 71:
+                      acc = acc + 1
+              return acc
+
+          x = np.arange(1024, dtype=np.float32)
+          y = np.ones(1024, dtype=np.float32)
+          with saxpy:
+              saxpy(x, y, 2.5)
+          assert np.allclose(y, 2.5 * x + 1.0)
+          seq = np.array([65, 67, 71, 84] * 10000, dtype=np.uint8)
+          with gc_cnt:
+              assert int(gc_cnt(seq, parallel=True)) == 20000
+
+          # Cold f64 parallel reduce & C-vectorcall compact
+          kp_sum64 = "kernel sum64(x: f64[n], n: len) -> f64 { let mut s = 0.0; for i in 0..n { s = s + x[i]; } return s; }"
+          k64 = kproof.compile_untrusted(kp_sum64)
+          bundle64 = k64.export_bundle()
+          k64.close()
+          with kproof.load_bundle_json(bundle64, trust_sdk_meta=False) as k64_cold:
+              a64 = np.linspace(1.0, 2.0, 65536, dtype=np.float64)
+              got64 = k64_cold.run_parallel(x=a64, n=len(a64), workers=2, reduce="sum_f64")
+              assert abs(got64 - float(np.sum(a64))) <= 1e-6 * float(np.sum(a64))
+
+          kp_cmp = "kernel fcmp(x: f32[n], out: mut f32[n], n: len) -> u64 { for i in 0..n { if x[i] > 500.0 { emit(out, x[i]); } } }"
+          with kproof.compile_untrusted(kp_cmp) as kcmp:
+              cx = np.arange(65536, dtype=np.float32)
+              cout = np.zeros(65536, dtype=np.float32)
+              cnt = int(kcmp(cx, cout, 65536, parallel=True))
+              assert cnt == int(np.sum(cx > 500.0))
+
+          print("WINDOWS WHEEL SMOKE TEST PASSED:", d["library_path"])
+          EOF
+          "$PY" "$TEST_DIR/smoke.py"
+
+      - name: Upload Windows wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-wheel-windows-py${{ matrix.python-version }}
+          path: dist/*.whl
+          retention-days: 14

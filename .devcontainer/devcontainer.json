@@ -1,0 +1,26 @@
+{
+  "name": "kproof (x86-64 AVX2 / AVX-512 Playground)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb"
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "postAttachCommand": "echo ''; echo 'kproof x86-64 playground ready! Activate venv: source .venv/bin/activate'; echo 'Try: python -m kproof negative-suite | python examples/sandboxed_udf_server.py | python examples/bench_machine.py --tag codespace'; echo ''",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "rust-lang.rust-analyzer"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python"
+      }
+    }
+  }
+}

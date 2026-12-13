@@ -1,0 +1,353 @@
+# 16-wide AVX-512F Fused Black-Scholes European Call Pricing + Greeks (Call, Delta, Gamma, Vega)
+#
+# Computes 4 outputs in ONE register-resident pass directly over SoA float32 arrays (0 temp allocations):
+#   d1    = (ln(S / K) + (r + 0.5 * vol^2) * T) / (vol * sqrt(T))
+#   d2    = d1 - vol * sqrt(T)
+#   call  = max(S * N(d1) - K * exp(-r * T) * N(d2), 0)
+#   delta = N(d1)
+#   gamma = phi(d1) / (S * vol * sqrt(T))
+#   vega  = S * sqrt(T) * phi(d1)
+#
+# Uses fast IEEE-754 polynomial expf/logf + Abramowitz-Stegun 26.2.17 N(x) (< 2e-5 rel err),
+# verified trailing .rodata pool (`vconst`), `.kasm` math macros (`vrcp_nr`, `vrsqrt_nr`, `vclamp`),
+# and `@inv auto`. Zero branches, zero divides, zero sqrts, 100% Win64 + SysV64 portable.
+kernel black_scholes_avx512
+abi portable
+features avx2, fma, avx512f
+fp rel(1e-4, 1e-5)
+max_bytes 4096
+returns void
+
+region spot   ro elem=4 len=len disjoint=call,delta,gamma,vega
+region strike ro elem=4 len=len disjoint=call,delta,gamma,vega
+region time   ro elem=4 len=len disjoint=call,delta,gamma,vega
+region vol    ro elem=4 len=len disjoint=call,delta,gamma,vega
+region call   rw elem=4 len=len disjoint=spot,strike,time,vol,delta,gamma,vega
+region delta  rw elem=4 len=len disjoint=spot,strike,time,vol,call,gamma,vega
+region gamma  rw elem=4 len=len disjoint=spot,strike,time,vol,call,delta,vega
+region vega   rw elem=4 len=len disjoint=spot,strike,time,vol,call,delta,gamma
+
+param ctx ctx {
+  +0  spot   ptr(spot)
+  +8  strike ptr(strike)
+  +16 time   ptr(time)
+  +24 vol    ptr(vol)
+  +32 call   ptr(call)
+  +40 delta  ptr(delta)
+  +48 gamma  ptr(gamma)
+  +56 vega   ptr(vega)
+  +64 len    u64(0..=16777216)
+  +72 rate   f32
+}
+
+const ZERO     = 0.0
+const HALF     = 0.5
+const NEG_HALF = -0.5
+const ONE      = 1.0
+const TWO      = 2.0
+const THREE    = 3.0
+const LN2      = 0.6931472
+const LOG2E    = 1.44269504
+const EXP_LO   = -87.0
+const EXP_HI   = 87.0
+const BIAS127  = 127.0
+const INV_SQRT2PI = 0.39894228
+const AS_P     = 0.2316419
+const AS_B1    = 0.31938154
+const AS_B2    = -0.35656378
+const AS_B3    = 1.781478
+const AS_B4    = -1.821256
+const AS_B5    = 1.3302744
+const E_C1     = 0.69315462
+const E_C2     = 0.24014077
+const E_C3     = 0.05586328
+const E_C4     = 0.00894621
+const E_C5     = 0.00189511
+const L_C3     = 0.33333334
+const L_C5     = 0.2
+const L_C7     = 0.14285715
+
+let idx      = arg0
+let p_spot   = arg1
+let p_strike = arg2
+let p_time   = arg3
+let p_vol    = tmp0
+let p_call   = tmp1
+let p_delta  = saved0
+let p_gamma  = saved1
+let p_vega   = saved2
+let end      = saved3
+let nxt      = ret0
+
+# Hoisted constants (live across loop)
+let c_one    = zmm0
+let c_two    = zmm1
+let c_three  = zmm2
+let c_half   = zmm3
+let c_rate   = zmm4
+let c_abs    = zmm5
+let c_mant   = zmm16
+let c_i127   = zmm17
+let c_zero   = zmm18
+
+# Loop working registers (zmm19..31 = 13 scratch/live ZMMs)
+let v_s      = zmm19
+let v_k      = zmm20
+let v_t      = zmm21
+let v_sqrt_t = zmm22
+let v_vst    = zmm23
+let v_d1     = zmm24
+let v_d2     = zmm25
+let v_phi1   = zmm26
+let v_nd1    = zmm27
+let t0       = zmm28
+let t1       = zmm29
+let t2       = zmm30
+let t3       = zmm31
+
+entry:
+  push p_delta
+  push p_gamma
+  push p_vega
+  push end
+
+  ld64 p_spot,   [arg0 + 0]
+  ld64 p_strike, [arg0 + 8]
+  ld64 p_time,   [arg0 + 16]
+  ld64 p_vol,    [arg0 + 24]
+  ld64 p_call,   [arg0 + 32]
+  ld64 p_delta,  [arg0 + 40]
+  ld64 p_gamma,  [arg0 + 48]
+  ld64 p_vega,   [arg0 + 56]
+  ld64 end,      [arg0 + 64]
+  vbroadcastss c_rate, [arg0 + 72]
+
+  vconst c_one,   ONE
+  vconst c_two,   TWO
+  vconst c_three, THREE
+  vconst c_half,  HALF
+  vconst c_zero,  ZERO
+
+  mov32 nxt, 0x7FFFFFFF
+  vpbroadcastd c_abs, nxt
+  mov32 nxt, 0x007FFFFF
+  vpbroadcastd c_mant, nxt
+  mov32 nxt, 127
+  vpbroadcastd c_i127, nxt
+
+  xor0 idx
+
+vloop:
+  @inv auto
+  @inv fact idx <= len
+  @inv var len - idx
+  lea nxt, [idx + 16]
+  cmp nxt, end
+  ja done
+
+  vmovups v_s, [p_spot   + idx*4 + 0]
+  vmovups v_k, [p_strike + idx*4 + 0]
+  vmovups v_t, [p_time   + idx*4 + 0]
+  vmovups v_phi1, [p_vol + idx*4 + 0]
+
+  # sqrt_t = T * rsqrt_nr(T); vsT = vol * sqrt_t
+  vrsqrt_nr t0, v_t, c_three, c_half, t1, t2
+  vmulps    v_sqrt_t, v_t, t0
+  vmulps    v_vst, v_phi1, v_sqrt_t
+
+  # ratio = S / K = S * rcp_nr(K)
+  vrcp_nr t0, v_k, c_two, t1
+  vmulps  t0, v_s, t0
+
+  # ln(ratio): e = ((bits >> 23) - 127), m = (bits & 0x7FFFFF) + 0x3F800000
+  vpsrld     t1, t0, 23
+  vpsubd     t1, t1, c_i127
+  vcvtdq2ps  t1, t1
+  vpand      t2, t0, c_mant
+  vpaddd     t2, t2, c_one
+  # t = (m - 1) / (m + 1)
+  vsubps     t0, t2, c_one
+  vaddps     t2, t2, c_one
+  vrcp_nr    t3, t2, c_two, v_d1
+  vmulps     t0, t0, t3
+  # ln_m = 2*t*(1 + t^2*(1/3 + t^2*(1/5 + t^2/7)))
+  vmulps     t2, t0, t0
+  vconst     v_d1, L_C7
+  vconst     t3, L_C5
+  vfmadd231ps t3, v_d1, t2
+  vconst     v_d1, L_C3
+  vfmadd231ps v_d1, t3, t2
+  vmovups    t3, c_one
+  vfmadd231ps t3, v_d1, t2
+  vmulps     t0, t0, c_two
+  vmulps     t0, t0, t3
+  vconst     t3, LN2
+  vfmadd231ps t0, t1, t3
+
+  # d1 = (ln(S/K) + (r + 0.5*vol^2)*T) / vsT
+  vmulps     t1, v_phi1, v_phi1
+  vmovups    t2, c_rate
+  vfmadd231ps t2, t1, c_half
+  vfmadd231ps t0, t2, v_t
+  vrcp_nr    t1, v_vst, c_two, t2
+  vmulps     v_d1, t0, t1
+  vsubps     v_d2, v_d1, v_vst
+
+  # --- phi(d1) and N(d1) ---
+  vpand     t0, v_d1, c_abs
+  # exp(-0.5 * d1^2):
+  vmulps     t1, t0, t0
+  vconst     t2, NEG_HALF
+  vmulps     t1, t1, t2
+  vconst     t2, LOG2E
+  vmulps     t1, t1, t2
+  vconst     t2, EXP_LO
+  vconst     t3, EXP_HI
+  vclamp     t1, t1, t2, t3
+  vconst     t2, BIAS127
+  vaddps     t1, t1, t2
+  vcvttps2dq t2, t1
+  vcvtdq2ps  t3, t2
+  vsubps     t1, t1, t3
+  vpslld     t2, t2, 23
+  # 2^f Horner
+  vconst     v_phi1, E_C5
+  vconst     t3, E_C4
+  vfmadd231ps t3, v_phi1, t1
+  vconst     v_phi1, E_C3
+  vfmadd231ps v_phi1, t3, t1
+  vconst     t3, E_C2
+  vfmadd231ps t3, v_phi1, t1
+  vconst     v_phi1, E_C1
+  vfmadd231ps v_phi1, t3, t1
+  vmovups    t3, c_one
+  vfmadd231ps t3, v_phi1, t1
+  vmulps     t3, t3, t2
+  vconst     t2, INV_SQRT2PI
+  vmulps     v_phi1, t3, t2
+
+  # t = 1 / (1 + AS_P * |d1|)
+  vconst     t1, AS_P
+  vmovups    t2, c_one
+  vfmadd231ps t2, t1, t0
+  vrcp_nr    t1, t2, c_two, t3
+  # tail = phi1 * t * (b1 + t*(b2 + t*(b3 + t*(b4 + t*b5))))
+  vconst     t0, AS_B5
+  vconst     t2, AS_B4
+  vfmadd231ps t2, t0, t1
+  vconst     t0, AS_B3
+  vfmadd231ps t0, t2, t1
+  vconst     t2, AS_B2
+  vfmadd231ps t2, t0, t1
+  vconst     t0, AS_B1
+  vfmadd231ps t0, t2, t1
+  vmulps     t0, t0, t1
+  vmulps     t0, t0, v_phi1
+  vsubps     t1, c_one, t0
+  vcmpps     k1, v_d1, c_zero, 29
+  vblendmps  v_nd1{k1}, t0, t1
+
+  # Store Delta, Gamma, Vega!
+  vmovups    [p_delta + idx*4 + 0], v_nd1
+  vmulps     t0, v_s, v_vst
+  vrcp_nr    t1, t0, c_two, t2
+  vmulps     t1, v_phi1, t1
+  vmovups    [p_gamma + idx*4 + 0], t1
+  vmulps     t0, v_s, v_sqrt_t
+  vmulps     t0, t0, v_phi1
+  vmovups    [p_vega  + idx*4 + 0], t0
+
+  # --- N(d2) ---
+  vpand     t0, v_d2, c_abs
+  vmulps     t1, t0, t0
+  vconst     t2, NEG_HALF
+  vmulps     t1, t1, t2
+  vconst     t2, LOG2E
+  vmulps     t1, t1, t2
+  vconst     t2, EXP_LO
+  vconst     t3, EXP_HI
+  vclamp     t1, t1, t2, t3
+  vconst     t2, BIAS127
+  vaddps     t1, t1, t2
+  vcvttps2dq t2, t1
+  vcvtdq2ps  t3, t2
+  vsubps     t1, t1, t3
+  vpslld     t2, t2, 23
+  vconst     v_phi1, E_C5
+  vconst     t3, E_C4
+  vfmadd231ps t3, v_phi1, t1
+  vconst     v_phi1, E_C3
+  vfmadd231ps v_phi1, t3, t1
+  vconst     t3, E_C2
+  vfmadd231ps t3, v_phi1, t1
+  vconst     v_phi1, E_C1
+  vfmadd231ps v_phi1, t3, t1
+  vmovups    t3, c_one
+  vfmadd231ps t3, v_phi1, t1
+  vmulps     t3, t3, t2
+  vconst     t2, INV_SQRT2PI
+  vmulps     v_phi1, t3, t2
+
+  vconst     t1, AS_P
+  vmovups    t2, c_one
+  vfmadd231ps t2, t1, t0
+  vrcp_nr    t1, t2, c_two, t3
+  vconst     t0, AS_B5
+  vconst     t2, AS_B4
+  vfmadd231ps t2, t0, t1
+  vconst     t0, AS_B3
+  vfmadd231ps t0, t2, t1
+  vconst     t2, AS_B2
+  vfmadd231ps t2, t0, t1
+  vconst     t0, AS_B1
+  vfmadd231ps t0, t2, t1
+  vmulps     t0, t0, t1
+  vmulps     t0, t0, v_phi1
+  vsubps     t1, c_one, t0
+  vcmpps     k1, v_d2, c_zero, 29
+  vblendmps  v_d2{k1}, t0, t1
+
+  # --- disc = exp(-r * T) ---
+  vmulps     t1, c_rate, v_t
+  vsubps     t1, c_zero, t1
+  vconst     t2, LOG2E
+  vmulps     t1, t1, t2
+  vconst     t2, EXP_LO
+  vconst     t3, EXP_HI
+  vclamp     t1, t1, t2, t3
+  vconst     t2, BIAS127
+  vaddps     t1, t1, t2
+  vcvttps2dq t2, t1
+  vcvtdq2ps  t3, t2
+  vsubps     t1, t1, t3
+  vpslld     t2, t2, 23
+  vconst     v_phi1, E_C5
+  vconst     t3, E_C4
+  vfmadd231ps t3, v_phi1, t1
+  vconst     v_phi1, E_C3
+  vfmadd231ps v_phi1, t3, t1
+  vconst     t3, E_C2
+  vfmadd231ps t3, v_phi1, t1
+  vconst     v_phi1, E_C1
+  vfmadd231ps v_phi1, t3, t1
+  vmovups    t3, c_one
+  vfmadd231ps t3, v_phi1, t1
+  vmulps     t3, t3, t2
+
+  # call = max(S * N(d1) - K * disc * N(d2), 0.0)
+  vmulps     t0, v_k, t3
+  vmulps     t1, v_s, v_nd1
+  vfnmadd231ps t1, t0, v_d2
+  vmaxps     t1, t1, c_zero
+  vmovups    [p_call + idx*4 + 0], t1
+
+  add idx, 16
+  jmp vloop
+
+done:
+  vzeroupper
+  pop end
+  pop p_vega
+  pop p_gamma
+  pop p_delta
+  ret

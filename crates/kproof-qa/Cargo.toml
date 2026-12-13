@@ -1,0 +1,25 @@
+[package]
+name = "kproof-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = false
+description = "Internal security verification QA binary (104-case negative corpus and differential soundness fuzzer) for kproof."
+
+[[bin]]
+name = "kproof-qa"
+path = "src/main.rs"
+
+[dependencies]
+kproof-spec.workspace = true
+kproof-verify.workspace = true
+kproof-encode.workspace = true
+kproof-exec.workspace = true
+kproof-store.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+rand.workspace = true

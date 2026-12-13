@@ -1,0 +1,56 @@
+[package]
+name = "kproof-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kproof-spec = { path = "../crates/kproof-spec" }
+kproof-verify = { path = "../crates/kproof-verify" }
+kproof-encode = { path = "../crates/kproof-encode" }
+kproof-lang = { path = "../crates/kproof-lang" }
+kproof-exec = { path = "../crates/kproof-exec" }
+kproof-runtime = { path = "../crates/kproof-runtime" }
+kproof-ffi = { path = "../crates/kproof-ffi" }
+serde_json = "1"
+
+[[bin]]
+name = "verify_raw"
+path = "fuzz_targets/verify_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_structured"
+path = "fuzz_targets/verify_structured.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kproof_parser"
+path = "fuzz_targets/kproof_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kbin_bundle_json"
+path = "fuzz_targets/kbin_bundle_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kasm_text_autoinv"
+path = "fuzz_targets/kasm_text_autoinv.rs"
+test = false
+doc = false
+bench = false

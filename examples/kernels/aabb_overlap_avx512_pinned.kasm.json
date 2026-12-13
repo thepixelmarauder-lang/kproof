@@ -1,0 +1,189 @@
+{
+  "contract": {
+    "name": "aabb_overlap_avx512_pinned",
+    "abi": "Win64",
+    "required_features": ["Avx2", "Popcnt", "Avx512F", "Avx512Bw", "Avx512Vl"],
+    "params": [
+      {
+        "name": "ctx",
+        "kind": {
+          "type": "ContextStruct",
+          "fields": [
+            { "offset": 0,  "name": "min_x_ptr", "kind": { "type": "Ptr", "region": "min_x" } },
+            { "offset": 8,  "name": "min_y_ptr", "kind": { "type": "Ptr", "region": "min_y" } },
+            { "offset": 16, "name": "min_z_ptr", "kind": { "type": "Ptr", "region": "min_z" } },
+            { "offset": 24, "name": "max_x_ptr", "kind": { "type": "Ptr", "region": "max_x" } },
+            { "offset": 32, "name": "max_y_ptr", "kind": { "type": "Ptr", "region": "max_y" } },
+            { "offset": 40, "name": "max_z_ptr", "kind": { "type": "Ptr", "region": "max_z" } },
+            { "offset": 48, "name": "hits_ptr",  "kind": { "type": "Ptr", "region": "hits" } },
+            { "offset": 56, "name": "len",       "kind": { "type": "Scalar64", "min_u64": 0, "max_u64": 268435456 } },
+            { "offset": 64, "name": "q_min_x",   "kind": { "type": "F32" } },
+            { "offset": 68, "name": "q_min_y",   "kind": { "type": "F32" } },
+            { "offset": 72, "name": "q_min_z",   "kind": { "type": "F32" } },
+            { "offset": 76, "name": "q_max_x",   "kind": { "type": "F32" } },
+            { "offset": 80, "name": "q_max_y",   "kind": { "type": "F32" } },
+            { "offset": 84, "name": "q_max_z",   "kind": { "type": "F32" } }
+          ]
+        }
+      }
+    ],
+    "regions": [
+      { "id": "min_x", "perm": "ReadOnly",  "elem_size": 4, "len_param": "len" },
+      { "id": "min_y", "perm": "ReadOnly",  "elem_size": 4, "len_param": "len" },
+      { "id": "min_z", "perm": "ReadOnly",  "elem_size": 4, "len_param": "len" },
+      { "id": "max_x", "perm": "ReadOnly",  "elem_size": 4, "len_param": "len" },
+      { "id": "max_y", "perm": "ReadOnly",  "elem_size": 4, "len_param": "len" },
+      { "id": "max_z", "perm": "ReadOnly",  "elem_size": 4, "len_param": "len" },
+      { "id": "hits",  "perm": "ReadWrite", "elem_size": 1, "len_param": "len" }
+    ],
+    "returns": { "type": "Scalar", "bits": 64 }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        { "op": "Push64", "reg": "rbx" },
+        { "op": "Push64", "reg": "rbp" },
+        { "op": "Push64", "reg": "rdi" },
+        { "op": "Push64", "reg": "rsi" },
+        { "op": "Push64", "reg": "r12" },
+        { "op": "Push64", "reg": "r13" },
+        { "op": "XorZero", "reg": "rax" },
+        { "op": "XorZero", "reg": "r8" },
+        { "op": "LoadU64", "dst": "rbx", "mem": { "base": "rcx", "disp": 0 } },
+        { "op": "LoadU64", "dst": "rbp", "mem": { "base": "rcx", "disp": 8 } },
+        { "op": "LoadU64", "dst": "rdi", "mem": { "base": "rcx", "disp": 16 } },
+        { "op": "LoadU64", "dst": "rsi", "mem": { "base": "rcx", "disp": 24 } },
+        { "op": "LoadU64", "dst": "r12", "mem": { "base": "rcx", "disp": 32 } },
+        { "op": "LoadU64", "dst": "r13", "mem": { "base": "rcx", "disp": 40 } },
+        { "op": "LoadU64", "dst": "r10", "mem": { "base": "rcx", "disp": 48 } },
+        { "op": "LoadU64", "dst": "rdx", "mem": { "base": "rcx", "disp": 56 } },
+        { "op": "MovImm32", "dst": "r11", "imm": 1 },
+        { "op": "VmovdFromGpr", "dst": 0, "src": "r11" },
+        { "op": "VpbroadcastbReg", "width": "W512", "dst": 17, "src": 0 },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 0, "mem": { "base": "rcx", "disp": 64 } },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 1, "mem": { "base": "rcx", "disp": 76 } },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 2, "mem": { "base": "rcx", "disp": 68 } },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 3, "mem": { "base": "rcx", "disp": 80 } },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 4, "mem": { "base": "rcx", "disp": 72 } },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 5, "mem": { "base": "rcx", "disp": 84 } },
+        { "op": "CmpImm64", "lhs": "rdx", "imm": 16 },
+        { "op": "Jcc", "cond": "b", "target": "tail_hdr" },
+        { "op": "Lea64", "dst": "r9", "mem": { "base": "rdx", "disp": -15 } }
+      ]
+    },
+    {
+      "label": "vec_hdr",
+      "invariant": {
+        "regs": {
+          "rax": { "kind": "Scalar" },
+          "rbx": { "kind": "PtrConst", "region": "min_x", "offset_bytes": 0 },
+          "rbp": { "kind": "PtrConst", "region": "min_y", "offset_bytes": 0 },
+          "rdi": { "kind": "PtrConst", "region": "min_z", "offset_bytes": 0 },
+          "rsi": { "kind": "PtrConst", "region": "max_x", "offset_bytes": 0 },
+          "r12": { "kind": "PtrConst", "region": "max_y", "offset_bytes": 0 },
+          "r13": { "kind": "PtrConst", "region": "max_z", "offset_bytes": 0 },
+          "r10": { "kind": "PtrConst", "region": "hits",  "offset_bytes": 0 },
+          "rdx": { "kind": "EqParam", "param": "len" },
+          "r8":  { "kind": "Scalar" },
+          "r9":  { "kind": "EqParamSub", "param": "len", "delta": 15 }
+        },
+        "vec_regs": [0, 1, 2, 3, 4, 5, 17],
+        "saved_stack": ["rbx", "rbp", "rdi", "rsi", "r12", "r13"],
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r8", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r8" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r8", "rhs": "r9" },
+        { "op": "Jcc", "cond": "ae", "target": "tail_hdr" },
+
+        { "op": "VmovupsLoad", "width": "W512", "dst": 16, "mem": { "base": "rbx", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "src1": 16, "src2": 1, "imm": 2 },
+        { "op": "VcmppsMaskMem", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 0, "mem": { "base": "rsi", "index": ["r8", 4], "disp": 0 }, "imm": 2 },
+
+        { "op": "VmovupsLoad", "width": "W512", "dst": 16, "mem": { "base": "rbp", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 16, "src2": 3, "imm": 2 },
+        { "op": "VcmppsMaskMem", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 2, "mem": { "base": "r12", "index": ["r8", 4], "disp": 0 }, "imm": 2 },
+
+        { "op": "VmovupsLoad", "width": "W512", "dst": 16, "mem": { "base": "rdi", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 16, "src2": 5, "imm": 2 },
+        { "op": "VcmppsMaskMem", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 4, "mem": { "base": "r13", "index": ["r8", 4], "disp": 0 }, "imm": 2 },
+
+        { "op": "Vpmovm2b", "width": "W128", "dst_vec": 16, "src_k": 1 },
+        { "op": "Vpand", "width": "W128", "dst": 16, "src1": 16, "src2": 17 },
+        { "op": "VmovdquStore", "width": "W128", "mem": { "base": "r10", "index": ["r8", 1], "disp": 0 }, "src": 16 },
+
+        { "op": "KmovwToGpr", "dst": "r11", "src_k": 1 },
+        { "op": "Popcnt32", "dst": "r11", "src": "r11" },
+        { "op": "Add64", "dst": "rax", "src": "r11" },
+
+        { "op": "AddImm64", "dst": "r8", "imm": 16 },
+        { "op": "Jmp", "target": "vec_hdr" }
+      ]
+    },
+    {
+      "label": "tail_hdr",
+      "invariant": {
+        "regs": {
+          "rax": { "kind": "Scalar" },
+          "rbx": { "kind": "PtrConst", "region": "min_x", "offset_bytes": 0 },
+          "rbp": { "kind": "PtrConst", "region": "min_y", "offset_bytes": 0 },
+          "rdi": { "kind": "PtrConst", "region": "min_z", "offset_bytes": 0 },
+          "rsi": { "kind": "PtrConst", "region": "max_x", "offset_bytes": 0 },
+          "r12": { "kind": "PtrConst", "region": "max_y", "offset_bytes": 0 },
+          "r13": { "kind": "PtrConst", "region": "max_z", "offset_bytes": 0 },
+          "r10": { "kind": "PtrConst", "region": "hits",  "offset_bytes": 0 },
+          "rdx": { "kind": "EqParam", "param": "len" },
+          "r8":  { "kind": "Scalar" }
+        },
+        "vec_regs": [0, 1, 2, 3, 4, 5],
+        "saved_stack": ["rbx", "rbp", "rdi", "rsi", "r12", "r13"],
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r8", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r8" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r8", "rhs": "rdx" },
+        { "op": "Jcc", "cond": "ae", "target": "done" },
+
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 16, "mem": { "base": "rbx", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "src1": 16, "src2": 1, "imm": 2 },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 16, "mem": { "base": "rsi", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 0, "src2": 16, "imm": 2 },
+
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 16, "mem": { "base": "rbp", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 16, "src2": 3, "imm": 2 },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 16, "mem": { "base": "r12", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 2, "src2": 16, "imm": 2 },
+
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 16, "mem": { "base": "rdi", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 16, "src2": 5, "imm": 2 },
+        { "op": "VbroadcastssMem", "width": "W512", "dst": 16, "mem": { "base": "r13", "index": ["r8", 4], "disp": 0 } },
+        { "op": "VcmppsMaskReg", "width": "W512", "dst_k": 1, "merge_k": 1, "src1": 4, "src2": 16, "imm": 2 },
+
+        { "op": "KmovwToGpr", "dst": "r11", "src_k": 1 },
+        { "op": "AndImm64", "dst": "r11", "imm": 1 },
+        { "op": "StoreU8", "mem": { "base": "r10", "index": ["r8", 1], "disp": 0 }, "src": "r11" },
+        { "op": "Add64", "dst": "rax", "src": "r11" },
+        { "op": "AddImm64", "dst": "r8", "imm": 1 },
+        { "op": "Jmp", "target": "tail_hdr" }
+      ]
+    },
+    {
+      "label": "done",
+      "insns": [
+        { "op": "Vzeroupper" },
+        { "op": "Pop64", "reg": "r13" },
+        { "op": "Pop64", "reg": "r12" },
+        { "op": "Pop64", "reg": "rsi" },
+        { "op": "Pop64", "reg": "rdi" },
+        { "op": "Pop64", "reg": "rbp" },
+        { "op": "Pop64", "reg": "rbx" },
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

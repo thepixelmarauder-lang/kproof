@@ -1,0 +1,50 @@
+rules:
+  - id: kproof-no-shell-true
+    message: "Forbid shell=True or os.system/os.popen command execution (command injection surface)."
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+
+  - id: kproof-no-dynamic-exec-or-pickle
+    message: "Forbid eval/exec/pickle/marshal/dynamic importlib deserialization or execution in kproof code."
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+      - pattern: marshal.load(...)
+      - pattern: importlib.import_module(...)
+
+  - id: kproof-json-dumps-allow-nan-false
+    message: "json.dumps() without allow_nan=False can emit non-RFC-8259 NaN/Infinity tokens."
+    severity: WARNING
+    languages: [python]
+    patterns:
+      - pattern: json.dumps(...)
+      - pattern-not: json.dumps(..., allow_nan=False, ...)
+
+  - id: kproof-untrusted-trust-sdk-meta
+    message: "load_bundle_json()/load_verified() without explicit trust_sdk_meta=False trusts uncertified SDK metadata hints; pass trust_sdk_meta=False for untrusted bundles."
+    severity: WARNING
+    languages: [python]
+    pattern-either:
+      - patterns:
+          - pattern: kproof.load_bundle_json(...)
+          - pattern-not: kproof.load_bundle_json(..., trust_sdk_meta=False, ...)
+      - patterns:
+          - pattern: kproof.load_verified(...)
+          - pattern-not: kproof.load_verified(..., trust_sdk_meta=False, ...)
+      - patterns:
+          - pattern: load_bundle_json(...)
+          - pattern-not: load_bundle_json(..., trust_sdk_meta=False, ...)
+      - patterns:
+          - pattern: load_verified(...)
+          - pattern-not: load_verified(..., trust_sdk_meta=False, ...)

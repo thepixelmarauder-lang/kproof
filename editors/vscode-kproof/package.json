@@ -1,0 +1,67 @@
+{
+  "name": "kproof-lang",
+  "displayName": "kproof (.kp / .kasm)",
+  "description": "Syntax highlighting, bracket matching, and kernel snippets for kproof (.kp) and verified x86-64 assembly (.kasm).",
+  "version": "0.18.0",
+  "publisher": "kproof",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "keywords": [
+    "kproof",
+    "simd",
+    "avx2",
+    "avx512",
+    "kasm",
+    "verification"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "kproof",
+        "aliases": [
+          "kproof",
+          "kp"
+        ],
+        "extensions": [
+          ".kp"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "kasm",
+        "aliases": [
+          "kproof-asm",
+          "kasm"
+        ],
+        "extensions": [
+          ".kasm"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "kproof",
+        "scopeName": "source.kproof",
+        "path": "./syntaxes/kproof.tmLanguage.json"
+      },
+      {
+        "language": "kasm",
+        "scopeName": "source.kasm",
+        "path": "./syntaxes/kasm.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "kproof",
+        "path": "./snippets/kproof.code-snippets"
+      }
+    ]
+  }
+}

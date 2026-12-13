@@ -1,0 +1,180 @@
+# 16-wide AVX-512F 3D OBB / Slab / Capsule / Sphere Minimum Squared Distance over SoA Point Cloud
+#
+# Given a 3D rounded oriented box (center `c`, 3 half-axes `u, v, w`, precomputed `inv_u2, inv_v2, inv_w2`
+# in `shp[0..12]`) and `pt_len` 3D points in SoA arrays `px, py, pz` (multiple of 16; caller pads tail
+# lanes with `points[0]` so minimum is exact with zero scalar tail), returns:
+#
+#   min_{i in 0..pt_len} || (p_i - c) - sum_{a in {u,v,w}} a * clamp(((p_i - c) . a) * inv_a2, -1, 1) ||^2
+#
+# Zero branches, zero `sqrt`, zero `div`, zero callee-saved pushes, 100% Win64 + SysV64 portable.
+kernel obb_min_dist_avx512
+abi portable
+features avx2, fma, avx512f
+fp rel(1e-5, 1e-6)
+max_bytes 2048
+returns f32
+
+region px ro elem=4 len=pt_len
+region py ro elem=4 len=pt_len
+region pz ro elem=4 len=pt_len
+region shp ro elem=4 len=shp_len
+
+param ctx ctx {
+  +0  px      ptr(px)
+  +8  py      ptr(py)
+  +16 pz      ptr(pz)
+  +24 pt_len  u64(0..=1048576)
+  +32 shp     ptr(shp)
+  +40 shp_len u64(12..=16)
+  +48 cx      f32
+  +52 cy      f32
+  +56 cz      f32
+}
+
+const NEG_ONE = -1.0
+const POS_ONE = 1.0
+const BIG_F32 = 3.4e38
+
+# 7 volatile GPRs only (zero stack pushes/pops on both Win64 and SysV64)
+let ctx_ptr = arg0
+let px_ptr  = arg1
+let py_ptr  = arg2
+let pz_ptr  = arg3
+let shp_ptr = tmp0
+let pt_end  = tmp1
+let next_i  = ret0
+
+# 22 volatile ZMMs (zmm0..5, zmm16..31)
+let best_d2 = zmm0
+let neg_one = zmm1
+let pos_one = zmm2
+let rx      = zmm3
+let ry      = zmm4
+let rz      = zmm5
+
+let cx      = zmm16
+let cy      = zmm17
+let cz      = zmm18
+let ux      = zmm19
+let uy      = zmm20
+let uz      = zmm21
+let vx      = zmm22
+let vy      = zmm23
+let vz      = zmm24
+let wx      = zmm25
+let wy      = zmm26
+let wz      = zmm27
+let tu      = zmm28
+let tv      = zmm29
+let tw      = zmm30
+let inv_tmp = zmm31
+
+entry:
+  ld64 px_ptr,  [ctx_ptr + 0]
+  ld64 py_ptr,  [ctx_ptr + 8]
+  ld64 pz_ptr,  [ctx_ptr + 16]
+  ld64 pt_end,  [ctx_ptr + 24]
+  ld64 shp_ptr, [ctx_ptr + 32]
+
+  vbroadcastss cx, [ctx_ptr + 48]
+  vbroadcastss cy, [ctx_ptr + 52]
+  vbroadcastss cz, [ctx_ptr + 56]
+
+  vbroadcastss ux, [shp_ptr + 0]
+  vbroadcastss uy, [shp_ptr + 4]
+  vbroadcastss uz, [shp_ptr + 8]
+  vbroadcastss vx, [shp_ptr + 12]
+  vbroadcastss vy, [shp_ptr + 16]
+  vbroadcastss vz, [shp_ptr + 20]
+  vbroadcastss wx, [shp_ptr + 24]
+  vbroadcastss wy, [shp_ptr + 28]
+  vbroadcastss wz, [shp_ptr + 32]
+
+  vconst best_d2, BIG_F32
+  vconst neg_one, NEG_ONE
+  vconst pos_one, POS_ONE
+
+  # ctx_ptr is no longer needed; reuse arg0 as loop index `idx`
+  let idx = arg0
+  xor0 idx
+
+pt_loop:
+  @inv reg px_ptr  = ptr(px, 0)
+  @inv reg py_ptr  = ptr(py, 0)
+  @inv reg pz_ptr  = ptr(pz, 0)
+  @inv reg shp_ptr = ptr(shp, 0)
+  @inv reg pt_end  = eq(pt_len)
+  @inv reg idx     = scalar
+  @inv vec best_d2, neg_one, pos_one, cx, cy, cz, ux, uy, uz, vx, vy, vz, wx, wy, wz
+  @inv fact idx <= pt_len
+  @inv var pt_len - idx
+  lea next_i, [idx + 16]
+  cmp next_i, pt_end
+  ja reduce
+
+  # relative = p - c
+  vmovups rx, [px_ptr + idx*4 + 0]
+  vsubps  rx, rx, cx
+  vmovups ry, [py_ptr + idx*4 + 0]
+  vsubps  ry, ry, cy
+  vmovups rz, [pz_ptr + idx*4 + 0]
+  vsubps  rz, rz, cz
+
+  # tu = clamp((relative . u) * inv_u2, -1, 1)
+  vmulps      tu, rx, ux
+  vfmadd231ps tu, ry, uy
+  vfmadd231ps tu, rz, uz
+  vbroadcastss inv_tmp, [shp_ptr + 36]
+  vmulps      tu, tu, inv_tmp
+  vmaxps      tu, tu, neg_one
+  vminps      tu, tu, pos_one
+
+  # tv = clamp((relative . v) * inv_v2, -1, 1)
+  vmulps      tv, rx, vx
+  vfmadd231ps tv, ry, vy
+  vfmadd231ps tv, rz, vz
+  vbroadcastss inv_tmp, [shp_ptr + 40]
+  vmulps      tv, tv, inv_tmp
+  vmaxps      tv, tv, neg_one
+  vminps      tv, tv, pos_one
+
+  # tw = clamp((relative . w) * inv_w2, -1, 1)
+  vmulps      tw, rx, wx
+  vfmadd231ps tw, ry, wy
+  vfmadd231ps tw, rz, wz
+  vbroadcastss inv_tmp, [shp_ptr + 44]
+  vmulps      tw, tw, inv_tmp
+  vmaxps      tw, tw, neg_one
+  vminps      tw, tw, pos_one
+
+  # d = relative - (u*tu + v*tv + w*tw) in place
+  vfnmadd231ps rx, ux, tu
+  vfnmadd231ps rx, vx, tv
+  vfnmadd231ps rx, wx, tw
+  vfnmadd231ps ry, uy, tu
+  vfnmadd231ps ry, vy, tv
+  vfnmadd231ps ry, wy, tw
+  vfnmadd231ps rz, uz, tu
+  vfnmadd231ps rz, vz, tv
+  vfnmadd231ps rz, wz, tw
+
+  # d2 = dx^2 + dy^2 + dz^2; best_d2 = min(best_d2, d2)
+  vmulps      rx, rx, rx
+  vfmadd231ps rx, ry, ry
+  vfmadd231ps rx, rz, rz
+  vminps      best_d2, best_d2, rx
+
+  add idx, 16
+  jmp pt_loop
+
+reduce:
+  vextracti64x4 ymm1, zmm0, 1
+  vminps        ymm0, ymm0, ymm1
+  vextractf128  xmm1, ymm0, 1
+  vminps        xmm0, xmm0, xmm1
+  vmovhlps      xmm1, xmm0, xmm0
+  vminps        xmm0, xmm0, xmm1
+  vmovshdup     xmm1, xmm0
+  vminss        xmm0, xmm0, xmm1
+  vzeroupper
+  ret

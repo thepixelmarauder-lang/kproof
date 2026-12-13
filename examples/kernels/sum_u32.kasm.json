@@ -1,0 +1,56 @@
+{
+  "contract": {
+    "name": "sum_u32",
+    "abi": "Win64",
+    "params": [
+      { "name": "ptr", "kind": { "type": "Ptr", "region": "r0" } },
+      { "name": "len", "kind": { "type": "Scalar", "bits": 64, "min_u64": 0, "max_u64": 1073741824 } }
+    ],
+    "regions": [
+      { "id": "r0", "perm": "ReadOnly", "elem_size": 4, "len_param": "len" }
+    ],
+    "returns": { "type": "Scalar", "bits": 64 }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        { "op": "XorZero", "reg": "rax" },
+        { "op": "XorZero", "reg": "r8" }
+      ]
+    },
+    {
+      "label": "loop_hdr",
+      "invariant": {
+        "regs": {
+          "rax": { "kind": "Scalar" },
+          "rcx": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "rdx": { "kind": "EqParam", "param": "len" },
+          "r8": { "kind": "Scalar" }
+        },
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r8", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r8" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r8", "rhs": "rdx" },
+        { "op": "Jcc", "cond": "ae", "target": "done" },
+        {
+          "op": "LoadU32",
+          "dst": "r9",
+          "mem": { "base": "rcx", "index": ["r8", 4], "disp": 0 }
+        },
+        { "op": "Add64", "dst": "rax", "src": "r9" },
+        { "op": "AddImm64", "dst": "r8", "imm": 1 },
+        { "op": "Jmp", "target": "loop_hdr" }
+      ]
+    },
+    {
+      "label": "done",
+      "insns": [
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

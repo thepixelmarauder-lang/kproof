@@ -1,0 +1,514 @@
+name: kproof CI (Linux SysV64 + Windows Win64 + macOS Fallback)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      hardening_only:
+        description: "Run only the Miri + TSan + 5x libFuzzer hardening job"
+        type: boolean
+        default: false
+      fuzz_seconds:
+        description: "Seconds per libFuzzer target (default 20; use 300-1800 for deep campaign)"
+        type: string
+        default: "20"
+  schedule:
+    - cron: '0 6 * * 0'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  verify-and-test:
+    name: ${{ matrix.os }} (${{ matrix.abi }})
+    if: github.event_name != 'schedule' && inputs.hardening_only != true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            abi: SysV64
+          - os: windows-latest
+            abi: Win64
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure Rust stable toolchain + clippy
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+
+      - name: Locked TCB Freeze & Zero-Unsafe Guardrail (kproof-policy-v0.15.0)
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'EOF'
+          import hashlib, pathlib, re, sys
+
+          FROZEN_TCB_SHA256 = "8484e67cda7709780ad317a99485cbc7d8cd4df527f70fd541b76eb4ae02ccc7"
+          FROZEN_POLICY = "kproof-policy-v0.15.0"
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          assert re.search(r'iced-x86\s*=\s*(?:"=1\.22\.0"|\{[^}]*version\s*=\s*"=1\.22\.0")', cargo_toml), 'Cargo.toml must pin iced-x86 to "=1.22.0"!'
+          cargo_lock = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+          assert 'name = "iced-x86"\nversion = "1.22.0"' in cargo_lock.replace("\r\n", "\n"), "Cargo.lock iced-x86 version drifted from 1.22.0!"
+
+          spec_path = pathlib.Path("crates/kproof-spec/src/lib.rs")
+          spec_src = spec_path.read_text(encoding="utf-8")
+          assert f'POLICY_VERSION: &str = "{FROZEN_POLICY}"' in spec_src, "POLICY_VERSION drifted!"
+          assert "#![forbid(unsafe_code)]" in spec_src[:600], "kproof-spec missing #![forbid(unsafe_code)]"
+
+          tcb_files = [spec_path] + sorted(pathlib.Path("crates/kproof-verify/src").rglob("*.rs"), key=lambda p: p.as_posix())
+          h = hashlib.sha256()
+          total_loc = 0
+          for f in tcb_files:
+              raw = f.read_bytes().replace(b"\r\n", b"\n")
+              rel = f.as_posix()
+              h.update(rel.encode() + b"\0" + raw)
+              txt = raw.decode("utf-8")
+              total_loc += len(txt.splitlines())
+              if rel in ("crates/kproof-spec/src/lib.rs", "crates/kproof-verify/src/lib.rs"):
+                  assert "#![forbid(unsafe_code)]" in txt[:600], f"{rel} missing #![forbid(unsafe_code)]"
+              # Reject any `unsafe {` or `unsafe fn` inside TCB source files
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  code_only = line.split("//", 1)[0]
+                  if re.search(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", code_only):
+                      sys.exit(f"FAIL: forbidden `unsafe` in TCB {rel}:{lineno}: {line}")
+
+          actual = h.hexdigest()
+          print(f"[TCB GUARDRAIL] policy={FROZEN_POLICY} files={len(tcb_files)} loc={total_loc} sha256={actual}")
+          if actual != FROZEN_TCB_SHA256:
+              sys.exit(
+                  f"FAIL: locked TCB (`kproof-spec` + `kproof-verify`) changed!\n"
+                  f"  expected={FROZEN_TCB_SHA256}\n"
+                  f"  actual  ={actual}\n"
+                  "Verification TCB is frozen at kproof-policy-v0.15.0; bump POLICY_VERSION intentionally if changing TCB."
+              )
+          print("[TCB GUARDRAIL] PASS — locked x86-64 + AArch64 verification TCB + iced-x86 =1.22.0 untouched and 100% safe Rust.")
+          EOF
+
+      - name: Single-Boundary-Exec architectural guardrail
+        shell: bash
+        run: |
+          PYTHON_BIN=$(command -v python3 || command -v python)
+          "$PYTHON_BIN" scripts/check_single_boundary_exec.py
+
+      - name: Strict Clippy lint check (zero correctness/suspicious/perf warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious -D clippy::perf -A clippy::result_large_err
+
+      - name: Compile-check all 5 libFuzzer targets (prevent fuzz bitrot)
+        if: runner.os == 'Linux'
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+
+      - name: Run full workspace tests (incl. perf budgets, tier parity, compiler fuzzer, guard-page & soak tests)
+        run: cargo test --locked --workspace
+
+      - name: Run permanent verifier cross-check (iced-x86 semantics), TCB stress/oracle & domain guard-page fuzzer
+        run: |
+          cargo test --locked -p kproof-verify --test iced_crosscheck --release
+          cargo test --locked -p kproof-verify --test wave8_tcb_stress_and_oracle --release
+          cargo test --locked -p kproof-exec --test domain_fuzz --release
+          cargo test --locked -p kproof-lang --test differential_fuzzer --release
+
+      - name: Build release CLI, QA runner, native FFI library, and Rust comparison benchmark
+        run: |
+          cargo build --locked --release -p kproof-cli -p kproof-qa -p kproof-ffi
+          cargo build --locked --release -p kproof-cli --example rust_vs_kproof
+
+      - name: Run 104-case negative security corpus (all 31 DiagCodes)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./target/release/kproof-qa.exe negative-suite
+          else
+            ./target/release/kproof-qa negative-suite
+          fi
+
+      - name: Run multi-contract bare-metal soundness & raw-byte chaos fuzzer
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./target/release/kproof-qa.exe check-soundness --iterations 5000
+          else
+            ./target/release/kproof-qa check-soundness --iterations 5000
+          fi
+
+      - name: Real Linux SysV64 Native C (gcc -O3 -march=native) vs libkproof_ffi.so (incl. ABI check & fused 2D Heat slab)
+        if: runner.os == 'Linux'
+        run: |
+          gcc -O3 -march=native -Wall -Wextra \
+            -Icrates/kproof-ffi/include \
+            examples/c_bench/bench_kproof_vs_c.c \
+            -Ltarget/release -lkproof_ffi -Wl,-rpath,target/release -lm \
+            -o bench_kproof_vs_c
+          ./bench_kproof_vs_c
+
+      - name: C ABI UBSan sanitizer check & strict _kproof_ext.c compiler warning gate (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          gcc -O2 -g -fsanitize=undefined -fno-sanitize-recover=all -Wall -Wextra \
+            -Icrates/kproof-ffi/include \
+            examples/c_bench/bench_kproof_vs_c.c \
+            -Ltarget/release -lkproof_ffi -Wl,-rpath,target/release -lm \
+            -o bench_kproof_vs_c_ubsan
+          ./bench_kproof_vs_c_ubsan
+          PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
+          gcc -O2 -Wall -Wextra -Werror -fPIC -shared -I"$PY_INC" python/kproof/_kproof_ext.c -o /tmp/_kproof_ext_warncheck.so
+          rm -f /tmp/_kproof_ext_warncheck.so
+
+      - name: Compile, link & execute generated C/C++20 bindgen header (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/kproof_bindgen_gate
+          mkdir -p /tmp/kproof_bindgen_gate/c
+          ./target/release/kproof bindgen examples/kernels/aabb_overlap_avx2.kasm.json --lang c --out /tmp/kproof_bindgen_gate/c/aabb_overlap.h
+          gcc -fsyntax-only -Wall -Wextra -Werror -Icrates/kproof-ffi/include -I/tmp/kproof_bindgen_gate/c -x c /tmp/kproof_bindgen_gate/c/aabb_overlap.h
+          g++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror -Icrates/kproof-ffi/include -I/tmp/kproof_bindgen_gate/c -x c++ /tmp/kproof_bindgen_gate/c/aabb_overlap.h
+          ./target/release/kproof bindgen examples/kernels/gather_mask_avx2.kasm --lang c --out /tmp/kproof_bindgen_gate/c/gather_mask.h
+          sed 's/u64(0..=1073741824)/u64(0..=1024)/' examples/kernels/gather_mask_avx2.kasm > /tmp/kproof_bindgen_gate/c/gather_tampered.kasm
+          cat > /tmp/kproof_bindgen_gate/c/test_gather.c <<'CEOF'
+          #include <math.h>
+          #include <stdio.h>
+          #include "gather_mask.h"
+
+          int main(void) {
+              KproofRegistry* reg = kproof_registry_new();
+              if (!reg) { fprintf(stderr, "registry_new failed\n"); return 1; }
+              if (kproof_load_gather_mask_avx2(reg, "examples/kernels/gather_mask_avx2.kasm") != 0) {
+                  fprintf(stderr, "load failed: %s\n", kproof_last_error());
+                  return 2;
+              }
+              const uint32_t indices[8] = {0u, 1u, 2u, 3u, 5u, 7u, 100u, 103u};
+              const float table[4] = {1.5f, 2.25f, 3.5f, 4.75f};
+              GatherMaskAvx2Ctx ctx = { indices, table, 8u, 4u };
+              KproofBufferDesc bufs[2];
+              kproof_make_bufs_gather_mask_avx2(&ctx, sizeof(indices), sizeof(table), bufs);
+              float want = 0.0f;
+              for (int i = 0; i < 8; ++i) { want += table[indices[i] & 3u]; }
+
+              float r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+              if (kproof_run_gather_mask_avx2(reg, &ctx, bufs, 2, &r1) != 0) { return 3; }
+              KproofKernelHandle* h = kproof_kernel_get(reg, "gather_mask_avx2");
+              if (!h) { return 4; }
+              if (kproof_run_handle_gather_mask_avx2(h, &ctx, bufs, 2, &r2) != 0) { return 5; }
+              KproofExecOpts opts = { (uint32_t)sizeof(KproofExecOpts), KPROOF_EXEC_FLAG_FLUSH_DENORMALS, 0u };
+              if (kproof_run_handle_gather_mask_avx2_opts(h, &ctx, bufs, 2, &opts, &r3) != 0) { return 6; }
+              if (fabsf(r1 - want) > 1e-4f || fabsf(r2 - want) > 1e-4f || fabsf(r3 - want) > 1e-4f) {
+                  fprintf(stderr, "mismatch: r1=%f r2=%f r3=%f want=%f\n", r1, r2, r3, want);
+                  return 7;
+              }
+              KproofBufferDesc short_bufs[2] = { bufs[0], bufs[1] };
+              short_bufs[0].byte_len = sizeof(indices) - 1u;
+              if (kproof_run_handle_gather_mask_avx2(h, &ctx, short_bufs, 2, &r2) != -4) { return 9; }
+              kproof_kernel_free(h);
+              kproof_registry_free(reg);
+
+              KproofRegistry* reg2 = kproof_registry_new();
+              int tamper_rc = kproof_load_gather_mask_avx2(reg2, "/tmp/kproof_bindgen_gate/c/gather_tampered.kasm");
+              kproof_registry_free(reg2);
+              if (tamper_rc != -3) {
+                  fprintf(stderr, "expected contract_sha256 tamper rc=-3, got %d\n", tamper_rc);
+                  return 8;
+              }
+              printf("C/C++20 bindgen live exec + _opts + contract_sha256 tamper check OK (sum=%.2f)\n", r3);
+              return 0;
+          }
+          CEOF
+          gcc -O2 -g -fsanitize=undefined -fno-sanitize-recover=all -Wall -Wextra -Werror \
+            -Icrates/kproof-ffi/include -I/tmp/kproof_bindgen_gate/c \
+            /tmp/kproof_bindgen_gate/c/test_gather.c \
+            -Ltarget/release -lkproof_ffi -Wl,-rpath,target/release -lm \
+            -o /tmp/kproof_bindgen_gate/c/test_gather_c
+          /tmp/kproof_bindgen_gate/c/test_gather_c
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -Icrates/kproof-ffi/include -I/tmp/kproof_bindgen_gate/c \
+            -x c++ /tmp/kproof_bindgen_gate/c/test_gather.c \
+            -Ltarget/release -lkproof_ffi -Wl,-rpath,target/release -lm \
+            -o /tmp/kproof_bindgen_gate/c/test_gather_cpp20
+          /tmp/kproof_bindgen_gate/c/test_gather_cpp20
+          rm -rf /tmp/kproof_bindgen_gate
+
+      - name: Python SDK turnkey pip install (KPROOF_REQUIRE_C_EXT=1) + CLI + C-Ext Torture + Integrations & AVX2 Parity (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --upgrade pip setuptools wheel numpy
+          KPROOF_REQUIRE_C_EXT=1 python3 -m pip install --no-build-isolation --no-deps -e .
+          python3 -m kproof doctor
+          python3 -m kproof ulp
+          python3 -m kproof init --stdout > /dev/null
+          python3 -c "import kproof; d = kproof.doctor(); assert d['fast_c_ext'] is True; assert d['abi_version'] == kproof.EXPECTED_ABI_VERSION"
+          python3 examples/showcases/test_v11_python_ux.py
+          python3 examples/showcases/test_c_ext_torture.py --require-c-ext
+          # AddressSanitizer + UBSan live torture gate on `_kproof_ext.c`
+          PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
+          BID=$(python3 -c "import pathlib, sys; sys.path.insert(0, 'python/kproof'); import build_ext; print(build_ext.compute_expected_build_id(pathlib.Path('.')))")
+          TMP_ASAN=$(mktemp -d)
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -fPIC -shared -I"$PY_INC" \
+            -DKPROOF_EXPECTED_BUILD_ID_RAW="$BID" \
+            python/kproof/_kproof_ext.c -o "$TMP_ASAN/_kproof_ext.so" -ldl
+          cp -r python/kproof "$TMP_ASAN/kproof"
+          rm -f "$TMP_ASAN/kproof"/_kproof_ext*.so "$TMP_ASAN/kproof"/_kproof_ext*.pyd
+          cp "$TMP_ASAN/_kproof_ext.so" "$TMP_ASAN/kproof/_kproof_ext.so"
+          ASAN_LIB=$(gcc -print-file-name=libasan.so)
+          LD_PRELOAD="$ASAN_LIB" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
+            KPROOF_PREFER_PYTHONPATH=1 PYTHONPATH="$TMP_ASAN" \
+            KPROOF_FFI_LIB="$PWD/target/release/libkproof_ffi.so" \
+            python3 examples/showcases/test_c_ext_torture.py --require-c-ext
+          rm -rf "$TMP_ASAN"
+          # Linux os.fork() safety check after FastPool warmup (verifies pthread_atfork + getpid() + Python lock reset)
+          python3 - <<'FORK_EOF'
+          import os, numpy as np, kproof
+
+          k = kproof.compile_untrusted(
+              "kernel fork_smoke(x: f32[n], out: mut f32[n], n: len) { for i in 0..n { out[i] = x[i] * 2.0 + 1.0; } }",
+              max_elems=65536,
+          )
+          x = np.arange(32768, dtype=np.float32)
+          out = np.zeros_like(x)
+          k(x, out, parallel=True)
+          assert np.allclose(out, x * 2.0 + 1.0)
+          pid = os.fork()
+          if pid == 0:
+              try:
+                  out_c = np.zeros_like(x)
+                  k(x, out_c, parallel=True)
+                  assert np.allclose(out_c, x * 2.0 + 1.0)
+                  os._exit(0)
+              except BaseException as exc:
+                  print("FORK CHILD FAILED:", exc)
+                  os._exit(1)
+          _, status = os.waitpid(pid, 0)
+          assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"fork child failed: {status}"
+          k.close()
+          print("[PASS] Linux os.fork()-after-FastPool smoke verified!")
+          FORK_EOF
+          # Live ASan + UBSan execution of _kproof_ext.so across the full C-ext torture suite
+          TMP_SAN=$(mktemp -d)
+          cp -r python/kproof "$TMP_SAN/kproof"
+          rm -f "$TMP_SAN/kproof"/_kproof_ext*.so
+          PY_INC=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
+          EXT_SUFFIX=$(python3 -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX') or '.so')")
+          LIBASAN=$(gcc -print-file-name=libasan.so)
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -fPIC -shared \
+            -I"$PY_INC" python/kproof/_kproof_ext.c -o "$TMP_SAN/kproof/_kproof_ext${EXT_SUFFIX}"
+          LD_PRELOAD="$LIBASAN" \
+            ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1" \
+            UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+            PYTHONPATH="$TMP_SAN" \
+            KPROOF_FFI_LIB="$PWD/target/release/libkproof_ffi.so" \
+            python3 examples/showcases/test_c_ext_torture.py --require-c-ext
+          rm -rf "$TMP_SAN"
+          python3 examples/integrations/arrow_duckdb_udf.py
+          python3 examples/ulp_accuracy_report.py --quick
+          python3 examples/sandboxed_udf_server.py --quick
+          KPROOF_SIMULATE_AVX2_ONLY=1 python3 examples/integrations/arrow_duckdb_udf.py
+          KPROOF_SIMULATE_AVX2_ONLY=1 python3 examples/sandboxed_udf_server.py --quick
+
+      - name: Verify sdist-to-wheel build & isolated venv smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build --sdist --outdir /tmp/kproof_sdist
+          SDIST_TAR=$(ls /tmp/kproof_sdist/kproof-*.tar.gz | head -n 1)
+          TEST_DIR=$(mktemp -d)
+          python3 -m venv "$TEST_DIR/.venv"
+          "$TEST_DIR/.venv/bin/pip" install --upgrade pip setuptools wheel numpy
+          KPROOF_REQUIRE_C_EXT=1 "$TEST_DIR/.venv/bin/pip" install --no-build-isolation "$SDIST_TAR"
+          (cd "$TEST_DIR" && "$TEST_DIR/.venv/bin/python" -c "import kproof; d = kproof.doctor(); assert d['native_supported'] and d['fast_c_ext']; print('SDIST SMOKE OK:', d['policy_version'], d['library_path'])")
+          rm -rf "$TEST_DIR" /tmp/kproof_sdist
+
+      - name: Setup Python 3.12 (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Python SDK turnkey MSVC install (KPROOF_REQUIRE_C_EXT=1) + CLI + C-Ext Torture + Integrations & AVX2 Parity (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip setuptools wheel numpy
+          KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 python -m pip install --no-build-isolation --no-deps -e .
+          python -m kproof doctor
+          python -m kproof ulp
+          python -m kproof init --stdout > /dev/null
+          python -c "import kproof; d = kproof.doctor(); assert d['fast_c_ext'] is True, f'MSVC C ext missing: {d}'; assert d['abi_version'] == kproof.EXPECTED_ABI_VERSION"
+          python examples/showcases/test_v11_python_ux.py
+          python examples/showcases/test_c_ext_torture.py --require-c-ext
+          python examples/integrations/arrow_duckdb_udf.py
+          python examples/ulp_accuracy_report.py --quick
+          python examples/sandboxed_udf_server.py --quick
+          KPROOF_SIMULATE_AVX2_ONLY=1 python examples/integrations/arrow_duckdb_udf.py
+          KPROOF_SIMULATE_AVX2_ONLY=1 python examples/sandboxed_udf_server.py --quick
+
+  macos-fallback-smoke:
+    name: macos-latest (Apple Silicon FallbackKernel smoke)
+    if: github.event_name != 'schedule' && inputs.hardening_only != true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install Python SDK in FallbackKernel mode & verify full API parity
+        run: |
+          python -m pip install --upgrade pip setuptools wheel numpy
+          KPROOF_SKIP_RUST_BUILD=1 python -m pip install --no-build-isolation --no-deps -e .
+          python -m kproof doctor
+          python -m kproof init --stdout > /dev/null
+          python - <<'EOF'
+          import numpy as np
+          import kproof
+
+          doc = kproof.doctor()
+          assert doc["native_supported"] is False, f"Expected non-x86 fallback on Apple Silicon: {doc}"
+
+          def saxpy_np(x, y, a):
+              y[:] = a * x + y
+
+          @kproof.kernel(fallback=saxpy_np)
+          def saxpy(x: kproof.f32["n"], y: kproof.mut_f32["n"], a: float):
+              for i in range(len(x)):
+                  y[i] = a * x[i] + y[i]
+
+          assert saxpy.is_fallback is True
+          x = np.arange(128, dtype=np.float32)
+          y = np.ones(128, dtype=np.float32)
+          with saxpy:
+              saxpy(x, y, 2.0)
+              assert np.allclose(y, 2.0 * x + 1.0)
+              b = saxpy.bench(x, y.copy(), 2.0, iters=5, warmup=1, print_out=False)
+              assert b["fallback"] is True and b["best_ms"] >= 0.0
+              t = saxpy.autotune(x, y.copy(), 2.0, iters=3, warmup=1)
+              assert t["best_workers"] == 1
+              rep = saxpy.perf_report()
+              assert rep["static_profile"] == "Fallback"
+              assert "<div" in saxpy._repr_html_()
+          print("[PASS] macOS Apple Silicon FallbackKernel full API parity verified!")
+          EOF
+
+  qemu-x86-64-live:
+    name: ubuntu-latest (QEMU x86-64 AVX2/FMA/BMI1/F16C + ABI canary live)
+    if: github.event_name != 'schedule' && inputs.hardening_only != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Configure Rust stable toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Verify QEMU TCG x86-64 ISA features and execute live SIMD + ABI canary tests
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kproof-cli
+          mkdir -p /tmp/kp_qemu_empty
+          qemu-x86_64 -cpu max ./target/release/kproof doctor /tmp/kp_qemu_empty --json | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          feats = {f.lower() for f in d['features']}
+          req = {'avx2', 'fma', 'bmi1', 'lzcnt', 'f16c', 'popcnt'}
+          missing = req - feats
+          assert not missing, f'QEMU missing expected x86-64 TCG features: {sorted(missing)} (got {sorted(feats)})'
+          print('[QEMU x86-64] Non-vacuous feature check OK:', sorted(feats))
+          "
+          rm -rf /tmp/kp_qemu_empty
+
+          EXEC_BIN=$(cargo test --locked --no-run --lib -p kproof-exec --message-format=json | python3 -c "import json,sys; print([m['executable'] for m in map(json.loads, sys.stdin) if m.get('reason')=='compiler-artifact' and m.get('executable')][-1])")
+          RUNTIME_BIN=$(cargo test --locked --no-run --lib -p kproof-runtime --message-format=json | python3 -c "import json,sys; print([m['executable'] for m in map(json.loads, sys.stdin) if m.get('reason')=='compiler-artifact' and m.get('executable')][-1])")
+          LANG_BIN=$(cargo test --locked --no-run --lib -p kproof-lang --message-format=json | python3 -c "import json,sys; print([m['executable'] for m in map(json.loads, sys.stdin) if m.get('reason')=='compiler-artifact' and m.get('executable')][-1])")
+          FFI_BIN=$(cargo test --locked --no-run --lib -p kproof-ffi --message-format=json | python3 -c "import json,sys; print([m['executable'] for m in map(json.loads, sys.stdin) if m.get('reason')=='compiler-artifact' and m.get('executable')][-1])")
+
+          qemu-x86_64 -cpu max "$EXEC_BIN" --test-threads=1 --nocapture \
+            v013_live_silicon_execution_bmi1_lzcnt \
+            hardware_abi_canary_trampoline_verifies_gpr_xmm_stack_and_detects_clobbers
+          qemu-x86_64 -cpu max "$RUNTIME_BIN" --test-threads=1 --nocapture \
+            v019_kasm_ergonomics_roundtrip \
+            v019_evex_high_xmm_ymm_sweep
+          qemu-x86_64 -cpu max "$LANG_BIN" --test-threads=1 --nocapture \
+            v013_live_f64_transcendentals_and_mixed_width_both_tiers
+          qemu-x86_64 -cpu max "$FFI_BIN" --test-threads=1 --nocapture \
+            wave4_mxcsr_rounding_propagation_and_unix_fork_safety
+
+  qemu-arm64-live:
+    name: ubuntu-latest (QEMU AArch64 live W^X + TCB)
+    if: github.event_name != 'schedule' && inputs.hardening_only != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ARM64 cross-toolchain and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Configure Rust stable toolchain with aarch64 target
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+      - name: Run live AArch64 TCB, W^X execution, and negative-suite under qemu-aarch64 -cpu max
+        run: bash scripts/test-arm64-qemu.sh
+
+  bounded-libfuzzer:
+    name: Scheduled / Manual Hardening (5x libFuzzer + Miri + TSan)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust nightly toolchain (miri + rust-src)
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+      - name: Miri UB check on pure-Rust TCB crates (kproof-spec + kproof-verify)
+        run: |
+          cargo +nightly miri test -p kproof-spec
+          # Upstream iced-x86 1.22.0 uses a 1-byte base-header pointer downcast (`&*(self_ptr as *const Self)`)
+          # that triggers Stacked Borrows; disabling only Stacked Borrows still checks all memory/uninit/align UB.
+          MIRIFLAGS="-Zmiri-disable-stacked-borrows" cargo +nightly miri test -p kproof-verify --lib -- v011_tcb_audit_regressions v013_tcb_dos_caps_worklist_temp_atoms_and_prevalidate_invariants exhaustive_prefix_mutation_decoder_matrix
+      - name: Rust TSan data-race check across all kproof-ffi & kproof-store lib tests
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1"
+        run: |
+          cargo +nightly test --lib -Zbuild-std -p kproof-ffi -p kproof-store --target x86_64-unknown-linux-gnu
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run 5x libFuzzer campaign (TCB raw, structured, DSL parser, .kbin/sdk_meta, .kasm auto-inv)
+        working-directory: fuzz
+        env:
+          RAW_FUZZ_SECS: ${{ inputs.fuzz_seconds || '20' }}
+        run: |
+          set -euo pipefail
+          FUZZ_SECS="$RAW_FUZZ_SECS"
+          if ! [[ "$FUZZ_SECS" =~ ^[0-9]+$ ]] || [ "$FUZZ_SECS" -lt 1 ] || [ "$FUZZ_SECS" -gt 3600 ]; then
+            echo "Invalid fuzz_seconds '$FUZZ_SECS' (expected 1..3600); defaulting to 20"
+            FUZZ_SECS=20
+          fi
+          echo "Running all 5 libFuzzer targets for ${FUZZ_SECS}s each..."
+          cargo +nightly fuzz run verify_raw -- -max_total_time="$FUZZ_SECS"
+          cargo +nightly fuzz run verify_structured -- -max_total_time="$FUZZ_SECS"
+          cargo +nightly fuzz run kproof_parser -- -max_total_time="$FUZZ_SECS"
+          cargo +nightly fuzz run kbin_bundle_json -- -max_total_time="$FUZZ_SECS"
+          cargo +nightly fuzz run kasm_text_autoinv -- -max_total_time="$FUZZ_SECS"

@@ -1,0 +1,168 @@
+# 8-wide AVX2+FMA 3D OBB / Slab / Capsule / Sphere Minimum Squared Distance over SoA Point Cloud
+#
+# Drop-in AVX2 companion to `obb_min_dist_avx512.kasm` (exact same 9-field ctx contract & `shp[0..12]`
+# layout, runs on Intel 12th-14th gen / AMD Zen 3 / any AVX2+FMA CPU!).
+# Uses ONLY Win64-volatile `ymm0..ymm5` (zero vector callee-saves), verified `.rodata` `vconst`,
+# zero `sqrt`, zero `div`, zero branches, 100% Win64 + SysV64 portable.
+# Assumes orthogonal half-axes `(u, v, w)` (exact for all OBBs, slabs, capsules, and spheres).
+kernel obb_min_dist_avx2
+abi portable
+features avx2, fma
+fp rel(1e-5, 1e-6)
+max_bytes 2048
+returns f32
+
+region px ro elem=4 len=pt_len
+region py ro elem=4 len=pt_len
+region pz ro elem=4 len=pt_len
+region shp ro elem=4 len=shp_len
+
+param ctx ctx {
+  +0  px      ptr(px)
+  +8  py      ptr(py)
+  +16 pz      ptr(pz)
+  +24 pt_len  u64(0..=1048576)
+  +32 shp     ptr(shp)
+  +40 shp_len u64(12..=16)
+  +48 cx      f32
+  +52 cy      f32
+  +56 cz      f32
+}
+
+const NEG_ONE = -1.0
+const POS_ONE = 1.0
+const BIG_F32 = 3.4e38
+
+let ctx_ptr = arg0
+let px_ptr  = arg1
+let py_ptr  = arg2
+let pz_ptr  = arg3
+let shp_ptr = tmp0
+let pt_end  = tmp1
+let idx     = saved0
+let next_i  = ret0
+
+# 6 Win64-volatile YMMs only (ymm0..ymm5)
+let best_d2 = ymm0
+let rx      = ymm1
+let ry      = ymm2
+let rz      = ymm3
+let t       = ymm4
+let s       = ymm5
+
+entry:
+  push idx
+  ld64 px_ptr,  [ctx_ptr + 0]
+  ld64 py_ptr,  [ctx_ptr + 8]
+  ld64 pz_ptr,  [ctx_ptr + 16]
+  ld64 pt_end,  [ctx_ptr + 24]
+  ld64 shp_ptr, [ctx_ptr + 32]
+  vconst best_d2, BIG_F32
+  xor0 idx
+
+pt_loop:
+  @inv reg ctx_ptr = ctx(ctx)
+  @inv reg px_ptr  = ptr(px, 0)
+  @inv reg py_ptr  = ptr(py, 0)
+  @inv reg pz_ptr  = ptr(pz, 0)
+  @inv reg shp_ptr = ptr(shp, 0)
+  @inv reg pt_end  = eq(pt_len)
+  @inv reg idx     = scalar
+  @inv vec best_d2
+  @inv stack idx
+  @inv fact idx <= pt_len
+  @inv var pt_len - idx
+  lea next_i, [idx + 8]
+  cmp next_i, pt_end
+  ja reduce
+
+  # relative = p - c (8 points at once)
+  vmovups      rx, [px_ptr + idx*4 + 0]
+  vbroadcastss s,  [ctx_ptr + 48]
+  vsubps       rx, rx, s
+  vmovups      ry, [py_ptr + idx*4 + 0]
+  vbroadcastss s,  [ctx_ptr + 52]
+  vsubps       ry, ry, s
+  vmovups      rz, [pz_ptr + idx*4 + 0]
+  vbroadcastss s,  [ctx_ptr + 56]
+  vsubps       rz, rz, s
+
+  # Axis U: t = clamp((r . u) * inv_u2, -1, 1); r -= u * t
+  vbroadcastss s, [shp_ptr + 0]
+  vmulps       t, rx, s
+  vbroadcastss s, [shp_ptr + 4]
+  vfmadd231ps  t, ry, s
+  vbroadcastss s, [shp_ptr + 8]
+  vfmadd231ps  t, rz, s
+  vbroadcastss s, [shp_ptr + 36]
+  vmulps       t, t, s
+  vconst       s, NEG_ONE
+  vmaxps       t, t, s
+  vconst       s, POS_ONE
+  vminps       t, t, s
+  vbroadcastss s, [shp_ptr + 0]
+  vfnmadd231ps rx, t, s
+  vbroadcastss s, [shp_ptr + 4]
+  vfnmadd231ps ry, t, s
+  vbroadcastss s, [shp_ptr + 8]
+  vfnmadd231ps rz, t, s
+
+  # Axis V: t = clamp((r . v) * inv_v2, -1, 1); r -= v * t
+  vbroadcastss s, [shp_ptr + 12]
+  vmulps       t, rx, s
+  vbroadcastss s, [shp_ptr + 16]
+  vfmadd231ps  t, ry, s
+  vbroadcastss s, [shp_ptr + 20]
+  vfmadd231ps  t, rz, s
+  vbroadcastss s, [shp_ptr + 40]
+  vmulps       t, t, s
+  vconst       s, NEG_ONE
+  vmaxps       t, t, s
+  vconst       s, POS_ONE
+  vminps       t, t, s
+  vbroadcastss s, [shp_ptr + 12]
+  vfnmadd231ps rx, t, s
+  vbroadcastss s, [shp_ptr + 16]
+  vfnmadd231ps ry, t, s
+  vbroadcastss s, [shp_ptr + 20]
+  vfnmadd231ps rz, t, s
+
+  # Axis W: t = clamp((r . w) * inv_w2, -1, 1); r -= w * t
+  vbroadcastss s, [shp_ptr + 24]
+  vmulps       t, rx, s
+  vbroadcastss s, [shp_ptr + 28]
+  vfmadd231ps  t, ry, s
+  vbroadcastss s, [shp_ptr + 32]
+  vfmadd231ps  t, rz, s
+  vbroadcastss s, [shp_ptr + 44]
+  vmulps       t, t, s
+  vconst       s, NEG_ONE
+  vmaxps       t, t, s
+  vconst       s, POS_ONE
+  vminps       t, t, s
+  vbroadcastss s, [shp_ptr + 24]
+  vfnmadd231ps rx, t, s
+  vbroadcastss s, [shp_ptr + 28]
+  vfnmadd231ps ry, t, s
+  vbroadcastss s, [shp_ptr + 32]
+  vfnmadd231ps rz, t, s
+
+  # d2 = rx^2 + ry^2 + rz^2; best_d2 = min(best_d2, d2)
+  vmulps       rx, rx, rx
+  vfmadd231ps  rx, ry, ry
+  vfmadd231ps  rx, rz, rz
+  vminps       best_d2, best_d2, rx
+
+  add idx, 8
+  jmp pt_loop
+
+reduce:
+  vextractf128 xmm1, ymm0, 1
+  vminps       xmm0, xmm0, xmm1
+  vmovhlps     xmm1, xmm0, xmm0
+  vminps       xmm0, xmm0, xmm1
+  vmovshdup    xmm1, xmm0
+  vminss       xmm0, xmm0, xmm1
+  vzeroupper
+  pop idx
+  ret

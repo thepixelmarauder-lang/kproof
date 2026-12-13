@@ -1,0 +1,21 @@
+[package]
+name = "kproof-lang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Untrusted high-level numeric micro-kernel DSL compiler targeting verified AVX-512 and AVX2 .kasm (100% outside the TCB)."
+
+[dependencies]
+kproof-spec = { workspace = true }
+kproof-encode = { workspace = true }
+kproof-verify = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+kproof-runtime = { workspace = true }
+

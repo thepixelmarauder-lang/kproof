@@ -1,0 +1,434 @@
+# 16-wide AoSoA-16 XPBD Cloth Dihedral Bending Hinge Solver (AVX-512F, portable Win64/SysV64)
+# Solves 16 vertex-disjoint cloth fold hinges per iteration (Bridson et al. 2003 / XPBD):
+#   - Uses `let` register aliases and `const`/`vconst` inline float constants (minimal 5-field ctx)
+#   - Uses fast `vrsqrt14ps` + `vrcp14ps` with 1 Newton-Raphson FMA refinement (full 24-bit IEEE precision,
+#     replacing 1x vsqrtps + 4x vdivps divide-pipe stalls!)
+#   - Branchless 5-term minimax `atan2_quick` and exact degeneracy masking
+kernel cloth_hinge_avx512
+abi portable
+features avx2, fma, avx512f
+fp rel(1e-4, 1e-5)
+max_bytes 4096
+returns void
+
+region pos rw elem=4 len=pos_len disjoint=par
+region par ro elem=4 len=par_len disjoint=pos
+
+param ctx ctx {
+  +0 pos ptr(pos)
+  +8 pos_len u64(0..=19660800)
+  +16 par ptr(par)
+  +24 par_len u64(0..=9830400)
+  +32 bend_over f32
+}
+
+# Inline FP32 constants (no boilerplate constant fields needed in ctx!)
+const ONE       = 1.0
+const HALF      = 0.5
+const TWO       = 2.0
+const THREE     = 3.0
+const PI        = 3.14159265
+const TAU       = 6.28318531
+const NEG_PI    = -3.14159265
+const FRAC_PI_2 = 1.57079633
+const EPS_EL2   = 1e-16
+const EPS_BOTH  = 1e-30
+const EPS_SUM   = 1e-20
+const A0        = 0.99997726
+const A1        = -0.33262347
+const A2        = 0.19354346
+const A3        = -0.11643287
+const A4        = 0.05265332
+const A5        = -0.01172120
+
+# Readable register aliases (Win64-volatile zmm0..5 & zmm16..31 only; 0 vector callee saves)
+let ctx_ptr  = arg0
+let pos_ptr  = arg1
+let pos_end  = arg2
+let par_ptr  = arg3
+let par_end  = tmp0
+let pos_idx  = tmp1
+let par_idx  = saved0
+let scratch  = ret0
+
+let zero     = zmm0
+let one      = zmm1
+let bend     = zmm2
+let t0       = zmm3
+let t1       = zmm4
+let t2       = zmm5
+
+let ex       = zmm16
+let ey       = zmm17
+let ez       = zmm18
+let d2x      = zmm19
+let d2y      = zmm20
+let d2z      = zmm21
+let d3x      = zmm22
+let d3y      = zmm23
+let d3z      = zmm24
+let sa_num   = zmm25
+let sb_num   = zmm26
+let ma_x     = zmm27
+let ma_y     = zmm28
+let ma_z     = zmm29
+let both     = zmm30
+let inv_el   = zmm31
+let valid    = k1
+
+entry:
+  push par_idx
+  ld64 pos_ptr, [ctx_ptr + 0]
+  ld64 pos_end, [ctx_ptr + 8]
+  ld64 par_ptr, [ctx_ptr + 16]
+  ld64 par_end, [ctx_ptr + 24]
+  vzero zero
+  vconst one, ONE
+  vbroadcastss bend, [ctx_ptr + 32]
+  xor0 pos_idx
+  xor0 par_idx
+
+tile_loop:
+  @inv reg ctx_ptr = ctx(ctx)
+  @inv reg pos_ptr = ptr(pos, 0)
+  @inv reg pos_end = eq(pos_len)
+  @inv reg par_ptr = ptr(par, 0)
+  @inv reg par_end = eq(par_len)
+  @inv reg pos_idx = scalar
+  @inv reg par_idx = scalar
+  @inv vec zero, one, bend
+  @inv stack par_idx
+  @inv fact pos_idx <= pos_len
+  @inv fact par_idx <= par_len
+  @inv var pos_len - pos_idx
+  lea scratch, [pos_idx + 192]
+  cmp scratch, pos_end
+  ja done
+  lea scratch, [par_idx + 96]
+  cmp scratch, par_end
+  ja done
+
+  # --- Phase A: Load x0..x3 and compute e = x1 - x0, d2 = x2 - x0, d3 = x3 - x0 ---
+  vmovups t0, [pos_ptr + pos_idx*4 + 0]
+  vmovups t1, [pos_ptr + pos_idx*4 + 64]
+  vmovups t2, [pos_ptr + pos_idx*4 + 128]
+  vmovups ex, [pos_ptr + pos_idx*4 + 192]
+  vmovups ey, [pos_ptr + pos_idx*4 + 256]
+  vmovups ez, [pos_ptr + pos_idx*4 + 320]
+  vsubps ex, ex, t0
+  vsubps ey, ey, t1
+  vsubps ez, ez, t2
+  vmovups d2x, [pos_ptr + pos_idx*4 + 384]
+  vmovups d2y, [pos_ptr + pos_idx*4 + 448]
+  vmovups d2z, [pos_ptr + pos_idx*4 + 512]
+  vsubps d2x, d2x, t0
+  vsubps d2y, d2y, t1
+  vsubps d2z, d2z, t2
+  vmovups d3x, [pos_ptr + pos_idx*4 + 576]
+  vmovups d3y, [pos_ptr + pos_idx*4 + 640]
+  vmovups d3z, [pos_ptr + pos_idx*4 + 704]
+  vsubps d3x, d3x, t0
+  vsubps d3y, d3y, t1
+  vsubps d3z, d3z, t2
+
+  # --- Phase B: sa_num = d2.e, sb_num = d3.e, ma = e x d2, mb = d3 x e ---
+  vmulps sa_num, d2x, ex
+  vfmadd231ps sa_num, d2y, ey
+  vfmadd231ps sa_num, d2z, ez
+  vmulps sb_num, d3x, ex
+  vfmadd231ps sb_num, d3y, ey
+  vfmadd231ps sb_num, d3z, ez
+
+  # ma = e x d2
+  vmulps ma_x, ey, d2z
+  vfnmadd231ps ma_x, ez, d2y
+  vmulps ma_y, ez, d2x
+  vfnmadd231ps ma_y, ex, d2z
+  vmulps ma_z, ex, d2y
+  vfnmadd231ps ma_z, ey, d2x
+
+  # mb = d3 x e (reuses d2x..d2z)
+  let mb_x = zmm19
+  let mb_y = zmm20
+  let mb_z = zmm21
+  vmulps mb_x, d3y, ez
+  vfnmadd231ps mb_x, d3z, ey
+  vmulps mb_y, d3z, ex
+  vfnmadd231ps mb_y, d3x, ez
+  vmulps mb_z, d3x, ey
+  vfnmadd231ps mb_z, d3y, ex
+
+  # --- Phase C: el2, la2, lb2, both, degeneracy mask, inv_el (vrsqrt14ps + 1 NR), y_atan, x_atan ---
+  let el2 = zmm22
+  let la2 = zmm23
+  let lb2 = zmm24
+  vmulps el2, ex, ex
+  vfmadd231ps el2, ey, ey
+  vfmadd231ps el2, ez, ez
+  vmulps la2, ma_x, ma_x
+  vfmadd231ps la2, ma_y, ma_y
+  vfmadd231ps la2, ma_z, ma_z
+  vmulps lb2, mb_x, mb_x
+  vfmadd231ps lb2, mb_y, mb_y
+  vfmadd231ps lb2, mb_z, mb_z
+  vmulps both, la2, lb2
+
+  # valid = (el2 >= 1e-16) && (both >= 1e-30); clamp dead lanes to 1.0
+  vconst t0, EPS_EL2
+  vcmpps valid, el2, t0, 29
+  vconst t1, EPS_BOTH
+  vcmpps valid{valid}, both, t1, 29
+  vblendmps el2{valid}, one, el2
+  vblendmps both{valid}, one, both
+
+  # inv_el = rsqrt_nr(el2): y1 = (0.5 * y0) * (3.0 - el2 * y0 * y0)
+  vrsqrt14ps inv_el, el2
+  vmulps t0, inv_el, inv_el
+  vconst t1, THREE
+  vfnmadd231ps t1, el2, t0
+  vconst t0, HALF
+  vmulps inv_el, inv_el, t0
+  vmulps inv_el, inv_el, t1
+
+  # y_atan = (ma x mb) . e * inv_el -> zmm16 (ex..ez dead after this)
+  let y_atan = zmm16
+  let x_atan = zmm17
+  let t3     = zmm18
+  vmulps t0, ma_y, mb_z
+  vfnmadd231ps t0, ma_z, mb_y
+  vmulps t1, ma_z, mb_x
+  vfnmadd231ps t1, ma_x, mb_z
+  vmulps t2, ma_x, mb_y
+  vfnmadd231ps t2, ma_y, mb_x
+  vmulps t0, t0, ex
+  vfmadd231ps t0, t1, ey
+  vfmadd231ps t0, t2, ez
+  vmulps y_atan, t0, inv_el
+
+  # x_atan = ma . mb
+  vmulps x_atan, ma_x, mb_x
+  vfmadd231ps x_atan, ma_y, mb_y
+  vfmadd231ps x_atan, ma_z, mb_z
+
+  # --- Phase D: Branchless atan2_quick(y_atan, x_atan) - rest wrapped to [-PI, PI] ---
+  vsubps t0, zero, x_atan
+  vmaxps t0, t0, x_atan
+  vsubps t1, zero, y_atan
+  vmaxps t1, t1, y_atan
+  vmaxps t2, t0, t1
+  vminps t3, t0, t1
+  vcmpps k2, t1, t0, 30
+  vcmpps k3, t2, zero, 30
+  vblendmps t2{k3}, one, t2
+
+  # a = least * rcp_nr(most_safe)
+  vrcp14ps t0, t2
+  vconst t1, TWO
+  vfnmadd231ps t1, t2, t0
+  vmulps t0, t0, t1
+  vmulps t0, t3, t0
+  vblendmps t0{k3}, zero, t0
+  vmulps t1, t0, t0
+
+  # 5-term Horner polynomial: a * (A0 + s*(A1 + s*(A2 + s*(A3 + s*(A4 + s*A5)))))
+  vconst t2, A5
+  vconst t3, A4
+  vfmadd231ps t3, t2, t1
+  vconst t2, A3
+  vfmadd231ps t2, t3, t1
+  vconst t3, A2
+  vfmadd231ps t3, t2, t1
+  vconst t2, A1
+  vfmadd231ps t2, t3, t1
+  vconst t3, A0
+  vfmadd231ps t3, t2, t1
+  vmulps t2, t0, t3
+
+  # Quadrant fixups
+  vconst t0, FRAC_PI_2
+  vsubps t0, t0, t2
+  vblendmps t2{k2}, t2, t0
+  vcmpps k4, x_atan, zero, 17
+  vconst t0, PI
+  vsubps t0, t0, t2
+  vblendmps t2{k4}, t2, t0
+  vcmpps k4, y_atan, zero, 17
+  vsubps t0, zero, t2
+  vblendmps t2{k4}, t2, t0
+  vblendmps t2{k3}, zero, t2
+
+  # off = angle - rest, wrap into [-PI, PI]
+  let off = zmm16
+  vmovups t0, [par_ptr + par_idx*4 + 256]
+  vsubps off, t2, t0
+  vconst t0, PI
+  vconst t1, TAU
+  vcmpps k2, off, t0, 30
+  vsubps t2, off, t1
+  vblendmps off{k2}, off, t2
+  vconst t0, NEG_PI
+  vcmpps k2, off, t0, 17
+  vaddps t2, off, t1
+  vblendmps off{k2}, off, t2
+
+  # --- Phase E: Gradients g2, g3, g0, g1, sum, step s = -off * rcp_nr(sum) ---
+  vmulps t0, el2, inv_el
+  # over = rcp_nr(both)
+  vrcp14ps t1, both
+  vconst t2, TWO
+  vfnmadd231ps t2, both, t1
+  vmulps both, t1, t2
+
+  # ia = lb2 * over -> zmm24, ib = la2 * over -> zmm23
+  let ia = zmm24
+  let ib = zmm23
+  vmulps t1, lb2, both
+  vmulps ib, la2, both
+  vmovups ia, t1
+
+  # g2 = ma * (-el * ia), g3 = mb * (-el * ib)
+  let g2x = zmm27
+  let g2y = zmm28
+  let g2z = zmm29
+  let g3x = zmm19
+  let g3y = zmm20
+  let g3z = zmm21
+  vsubps t0, zero, t0
+  vmulps t1, t0, ia
+  vmulps t2, t0, ib
+  vmulps g2x, ma_x, t1
+  vmulps g2y, ma_y, t1
+  vmulps g2z, ma_z, t1
+  vmulps g3x, mb_x, t2
+  vmulps g3y, mb_y, t2
+  vmulps g3z, mb_z, t2
+
+  # sa = sa_num * inv_el2, sb = sb_num * inv_el2
+  let sa = zmm25
+  let sb = zmm26
+  vmulps inv_el, inv_el, inv_el
+  vmulps sa, sa_num, inv_el
+  vmulps sb, sb_num, inv_el
+  vsubps t0, sa, one
+  vsubps t1, sb, one
+
+  # g0 = g2*(sa-1) + g3*(sb-1) -> (zmm5, zmm17, zmm18)
+  let g0x = zmm5
+  let g0y = zmm17
+  let g0z = zmm18
+  vmulps g0x, g2x, t0
+  vfmadd231ps g0x, g3x, t1
+  vmulps g0y, g2y, t0
+  vfmadd231ps g0y, g3y, t1
+  vmulps g0z, g2z, t0
+  vfmadd231ps g0z, g3z, t1
+
+  # g1 = -(g2*sa + g3*sb) -> (zmm3, zmm4, zmm30)
+  let g1x = zmm3
+  let g1y = zmm4
+  let g1z = zmm30
+  vmovups g1x, zero
+  vfnmadd231ps g1x, g2x, sa
+  vfnmadd231ps g1x, g3x, sb
+  vmovups g1y, zero
+  vfnmadd231ps g1y, g2y, sa
+  vfnmadd231ps g1y, g3y, sb
+  vmovups g1z, zero
+  vfnmadd231ps g1z, g2z, sa
+  vfnmadd231ps g1z, g3z, sb
+
+  # sum = bend_over*soft + w0*|g0|^2 + w1*|g1|^2 + (w2*ia + w3*ib)*el2 -> zmm25
+  let sum = zmm25
+  let tmp_a = zmm26
+  let tmp_b = zmm31
+  vmovups sum, [par_ptr + par_idx*4 + 320]
+  vmulps sum, sum, bend
+  vmulps tmp_a, g0x, g0x
+  vfmadd231ps tmp_a, g0y, g0y
+  vfmadd231ps tmp_a, g0z, g0z
+  vmovups tmp_b, [par_ptr + par_idx*4 + 0]
+  vfmadd231ps sum, tmp_b, tmp_a
+  vmulps tmp_a, g1x, g1x
+  vfmadd231ps tmp_a, g1y, g1y
+  vfmadd231ps tmp_a, g1z, g1z
+  vmovups tmp_b, [par_ptr + par_idx*4 + 64]
+  vfmadd231ps sum, tmp_b, tmp_a
+  vmovups tmp_a, [par_ptr + par_idx*4 + 128]
+  vmulps tmp_a, tmp_a, ia
+  vmovups tmp_b, [par_ptr + par_idx*4 + 192]
+  vfmadd231ps tmp_a, tmp_b, ib
+  vfmadd231ps sum, tmp_a, el2
+
+  # Final validity check: sum > 1e-20; s = valid ? (-off * rcp_nr(sum)) : 0.0
+  let step_s = zmm16
+  let w_tmp  = zmm22
+  let p_tmp  = zmm23
+  let r_tmp  = zmm24
+  vconst w_tmp, EPS_SUM
+  vcmpps valid{valid}, sum, w_tmp, 30
+  vblendmps sum{valid}, one, sum
+  vrcp14ps r_tmp, sum
+  vconst p_tmp, TWO
+  vfnmadd231ps p_tmp, sum, r_tmp
+  vmulps r_tmp, r_tmp, p_tmp
+  vsubps step_s, zero, off
+  vmulps step_s, step_s, r_tmp
+  vblendmps step_s{valid}, zero, step_s
+
+  # --- Phase F: Update x0..x3 in place ---
+  vmovups w_tmp, [par_ptr + par_idx*4 + 0]
+  vmulps w_tmp, w_tmp, step_s
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 0]
+  vfmadd231ps p_tmp, g0x, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 0], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 64]
+  vfmadd231ps p_tmp, g0y, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 64], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 128]
+  vfmadd231ps p_tmp, g0z, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 128], p_tmp
+
+  vmovups w_tmp, [par_ptr + par_idx*4 + 64]
+  vmulps w_tmp, w_tmp, step_s
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 192]
+  vfmadd231ps p_tmp, g1x, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 192], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 256]
+  vfmadd231ps p_tmp, g1y, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 256], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 320]
+  vfmadd231ps p_tmp, g1z, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 320], p_tmp
+
+  vmovups w_tmp, [par_ptr + par_idx*4 + 128]
+  vmulps w_tmp, w_tmp, step_s
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 384]
+  vfmadd231ps p_tmp, g2x, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 384], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 448]
+  vfmadd231ps p_tmp, g2y, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 448], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 512]
+  vfmadd231ps p_tmp, g2z, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 512], p_tmp
+
+  vmovups w_tmp, [par_ptr + par_idx*4 + 192]
+  vmulps w_tmp, w_tmp, step_s
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 576]
+  vfmadd231ps p_tmp, g3x, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 576], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 640]
+  vfmadd231ps p_tmp, g3y, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 640], p_tmp
+  vmovups p_tmp, [pos_ptr + pos_idx*4 + 704]
+  vfmadd231ps p_tmp, g3z, w_tmp
+  vmovups [pos_ptr + pos_idx*4 + 704], p_tmp
+
+  add pos_idx, 192
+  add par_idx, 96
+  jmp tile_loop
+
+done:
+  vzeroupper
+  pop par_idx
+  ret

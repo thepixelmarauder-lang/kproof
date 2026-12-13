@@ -1,0 +1,29 @@
+# Real-Time 4K HDR ACES Filmic Tone-Mapping + Exposure + Contrast + sRGB Gamma
+# Compiles to verified AVX-512 (16-wide) AND AVX2 (8-wide) with exact scalar tail.
+max_bytes 16384
+kernel hdr_tonemap(
+    in_r: f32[n], in_g: f32[n], in_b: f32[n],
+    out_r: mut f32[n], out_g: mut f32[n], out_b: mut f32[n],
+    n: len,
+    exposure: f32,
+    contrast: f32,
+    inv_gamma: f32,
+) {
+    for i in 0..n {
+        let r = in_r[i] * exposure
+        let g = in_g[i] * exposure
+        let b = in_b[i] * exposure
+
+        let rt = clamp((r * (2.51 * r + 0.03)) / (r * (2.43 * r + 0.59) + 0.14), 0.0, 1.0)
+        let gt = clamp((g * (2.51 * g + 0.03)) / (g * (2.43 * g + 0.59) + 0.14), 0.0, 1.0)
+        let bt = clamp((b * (2.51 * b + 0.03)) / (b * (2.43 * b + 0.59) + 0.14), 0.0, 1.0)
+
+        let rc = clamp((rt - 0.5) * contrast + 0.5, 1.0e-6, 1.0)
+        let gc = clamp((gt - 0.5) * contrast + 0.5, 1.0e-6, 1.0)
+        let bc = clamp((bt - 0.5) * contrast + 0.5, 1.0e-6, 1.0)
+
+        out_r[i] = pow(rc, inv_gamma)
+        out_g[i] = pow(gc, inv_gamma)
+        out_b[i] = pow(bc, inv_gamma)
+    }
+}

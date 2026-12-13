@@ -1,0 +1,617 @@
+name: Release kproof (PyPI wheels + GitHub Release CLI/SDK/sdist)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Manual dispatch target (dry-run builds & smoke-tests without uploading; prod PyPI is v* tag only)"
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - testpypi
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  preflight-and-sdist:
+    name: Preflight (TCB Guardrail, Version Check & sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify Locked TCB Freeze & Tag/Package Version Match
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, sys, tomllib
+
+          FROZEN_TCB_SHA256 = "8484e67cda7709780ad317a99485cbc7d8cd4df527f70fd541b76eb4ae02ccc7"
+          FROZEN_POLICY = "kproof-policy-v0.15.0"
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          assert re.search(r'iced-x86\s*=\s*(?:"=1\.22\.0"|\{[^}]*version\s*=\s*"=1\.22\.0")', cargo_toml), "iced-x86 pin drifted"
+          cargo_lock = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+          assert 'name = "iced-x86"\nversion = "1.22.0"' in cargo_lock.replace("\r\n", "\n"), "Cargo.lock iced-x86 drifted"
+
+          spec_path = pathlib.Path("crates/kproof-spec/src/lib.rs")
+          assert f'POLICY_VERSION: &str = "{FROZEN_POLICY}"' in spec_path.read_text(encoding="utf-8")
+          tcb_files = [spec_path] + sorted(pathlib.Path("crates/kproof-verify/src").rglob("*.rs"), key=lambda p: p.as_posix())
+          h = hashlib.sha256()
+          for f in tcb_files:
+              raw = f.read_bytes().replace(b"\r\n", b"\n")
+              h.update(f.as_posix().encode() + b"\0" + raw)
+          actual = h.hexdigest()
+          if actual != FROZEN_TCB_SHA256:
+              sys.exit(f"FAIL: TCB SHA-256 drifted: expected={FROZEN_TCB_SHA256}, actual={actual}")
+
+          py_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          rs_ver = tomllib.loads(cargo_toml)["workspace"]["package"]["version"]
+          assert py_ver == rs_ver, f"Version mismatch: pyproject.toml={py_ver} != Cargo.toml={rs_ver}"
+
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag = os.environ.get("GITHUB_REF_NAME", "")
+              expected_tag = f"v{py_ver}"
+              assert tag == expected_tag, f"Release tag {tag!r} does not match package version {expected_tag!r}"
+
+          print(f"PREFLIGHT OK: version={py_ver}, policy={FROZEN_POLICY}, tcb={actual[:16]}...")
+          PY
+
+      - name: Build and Verify Source Distribution (sdist)
+        run: |
+          python -m pip install --upgrade pip "setuptools>=77.0" wheel build
+          python -m build --sdist --no-isolation --outdir dist .
+          python - <<'PY'
+          import glob, tarfile
+          sdists = glob.glob("dist/kproof-*.tar.gz")
+          assert len(sdists) == 1, sdists
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          for req in ("LICENSE", "LICENSE-AGPL-3.0", "COMMERCIAL-LICENSE.md", "Cargo.lock", "pyproject.toml"):
+              assert any(n.endswith("/" + req) for n in names), f"Missing {req} in {sdists[0]}"
+          print(f"Verified sdist {sdists[0]} ({len(names)} files)")
+          PY
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-sdist
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  wheels-linux:
+    name: Linux manylinux_2_28_x86_64 (Python 3.11-3.14)
+    needs: preflight-and-sdist
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64@sha256:abd77986c6958026d45b80ce7c02316cc27861391c8b2825fc618750834d1d6c # 2026.12.05-3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain inside manylinux_2_28 container
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust TCB native FFI library against glibc 2.28
+        run: |
+          cargo build --locked --release -p kproof-ffi
+          ldd target/release/libkproof_ffi.so
+
+      - name: Build, auditwheel-repair & clean-venv smoke-test Python 3.11-3.14 wheels
+        run: |
+          set -euo pipefail
+          mkdir -p dist dist_raw
+          cat > /tmp/kproof_release_smoke.py <<'EOF'
+          import numpy as np
+          import kproof
+
+          d = kproof.doctor()
+          assert d["fast_c_ext"] is True, f"Missing _kproof_ext in wheel: {d}"
+          assert d["abi_version"] == kproof.EXPECTED_ABI_VERSION
+          assert kproof.pool_stats()["active_workers"] >= 1
+
+          @kproof.kernel
+          def saxpy(x: kproof.f32["n"], y: kproof.mut_f32["n"], a: float):
+              for i in range(len(x)):
+                  y[i] = a * x[i] + y[i]
+
+          x = np.arange(1024, dtype=np.float32)
+          y = np.ones(1024, dtype=np.float32)
+          with saxpy:
+              saxpy(x, y, 2.5)
+          assert np.allclose(y, 2.5 * x + 1.0)
+
+          kp_sum64 = "kernel sum64(x: f64[n], n: len) -> f64 { let mut s = 0.0; for i in 0..n { s = s + x[i]; } return s; }"
+          k64 = kproof.compile_untrusted(kp_sum64)
+          bundle64 = k64.export_bundle()
+          k64.close()
+          with kproof.load_bundle_json(bundle64, trust_sdk_meta=False) as k64_cold:
+              a64 = np.linspace(1.0, 2.0, 65536, dtype=np.float64)
+              got64 = k64_cold.run_parallel(x=a64, n=len(a64), workers=2, reduce="sum_f64")
+              assert abs(got64 - float(np.sum(a64))) <= 1e-6 * float(np.sum(a64))
+
+          kp_cmp = "kernel fcmp(x: f32[n], out: mut f32[n], n: len) -> u64 { for i in 0..n { if x[i] > 500.0 { emit(out, x[i]); } } }"
+          with kproof.compile_untrusted(kp_cmp) as kcmp:
+              cx = np.arange(65536, dtype=np.float32)
+              cout = np.zeros(65536, dtype=np.float32)
+              assert int(kcmp(cx, cout, 65536, parallel=True)) == int(np.sum(cx > 500.0))
+
+          # v0.19.0 / kproof-policy-v0.13.0: f64 transcendentals + mixed f64+f32
+          kp_f64_mix = "kernel f64mix(x: f64[n], y: f32[n], out: mut f64[n], n: len) { for i in 0..n { out[i] = exp(x[i]) + y[i]; } }"
+          with kproof.compile_untrusted(kp_f64_mix) as kmix:
+              mx = np.linspace(-2.0, 2.0, 128, dtype=np.float64)
+              my = np.linspace(0.5, 1.5, 128, dtype=np.float32)
+              mo = np.zeros(128, dtype=np.float64)
+              kmix(mx, my, mo, 128)
+              assert float(np.max(np.abs(mo - (np.exp(mx) + my.astype(np.float64))))) < 1e-12
+
+          print("MANYLINUX RELEASE SMOKE PASSED:", d["library_path"])
+          EOF
+
+          for PYTAG in cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314; do
+            PYBIN="/opt/python/${PYTAG}/bin/python"
+            rm -rf build dist_raw/*
+            "$PYBIN" -m pip install --upgrade pip "setuptools>=77.0" wheel
+            KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 \
+              "$PYBIN" -m pip wheel --no-build-isolation --no-deps -w dist_raw .
+            RAW_WHL=$(ls dist_raw/*.whl | head -n 1)
+            auditwheel repair --plat manylinux_2_28_x86_64 -w dist "$RAW_WHL"
+
+            WHEEL_PATH=$(ls "$(pwd)"/dist/*-"${PYTAG}"-*.whl | head -n 1)
+            TEST_DIR=$(mktemp -d)
+            (
+              cd "$TEST_DIR"
+              "$PYBIN" -m venv .venv
+              VENV_PY="$TEST_DIR/.venv/bin/python"
+              "$VENV_PY" -m pip install --upgrade pip
+              "$VENV_PY" -m pip install "$WHEEL_PATH"
+              "$VENV_PY" -m kproof doctor
+              "$VENV_PY" /tmp/kproof_release_smoke.py
+            )
+            rm -rf "$TEST_DIR"
+          done
+          rm -f /tmp/kproof_release_smoke.py
+          ls -lh dist/
+
+      - name: Upload Linux manylinux_2_28 wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-wheels-linux
+          path: dist/*.whl
+          retention-days: 7
+
+  wheels-musllinux:
+    name: Linux musllinux_1_2_x86_64 / Alpine (Python 3.11-3.14)
+    needs: preflight-and-sdist
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/musllinux_1_2_x86_64@sha256:2454dbb78e7ce3bc46ecdaf503d16b54cf01b334b2b445e1d323d8b86be48894 # 2026.12.05-4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain inside musllinux_1_2 container
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust TCB native FFI cdylib against musl 1.2
+        env:
+          RUSTFLAGS: "-C target-feature=-crt-static"
+        run: |
+          cargo build --locked --release -p kproof-ffi
+          ldd target/release/libkproof_ffi.so
+
+      - name: Build, auditwheel-repair & clean-venv smoke-test Python 3.11-3.14 musllinux wheels
+        run: |
+          set -euo pipefail
+          mkdir -p dist dist_raw
+          cat > /tmp/kproof_musl_release_smoke.py <<'EOF'
+          import numpy as np
+          import kproof
+
+          d = kproof.doctor()
+          assert d["fast_c_ext"] is True, f"Missing _kproof_ext in wheel: {d}"
+          assert d["abi_version"] == kproof.EXPECTED_ABI_VERSION
+          assert kproof.pool_stats()["active_workers"] >= 1
+
+          py_src = """
+          def newton_step(g: float, v: float) -> float:
+              return 0.5 * (g + v / g)
+
+          def approx_sqrt(x: f32["n"], out: mut_f32["n"]):
+              for i in range(len(x)):
+                  v = x[i]
+                  g = 1.0
+                  for _step in range(12):
+                      nxt = newton_step(g, v)
+                      if abs(nxt - g) < 1e-6:
+                          g = nxt
+                          break
+                      g = nxt
+                  out[i] = g
+          """
+          x = np.linspace(1.0, 4096.0, 2048, dtype=np.float32)
+          with kproof.compile_untrusted(py_src) as kern:
+              got = kern.run_new(x)
+          diag = kproof.diagnose(got, np.sqrt(x))
+          assert diag["passed"] is True and diag["max_ulp"] <= 4, diag
+
+          kp_sum64 = "kernel sum64(x: f64[n], n: len) -> f64 { let mut s = 0.0; for i in 0..n { s = s + x[i]; } return s; }"
+          k64 = kproof.compile_untrusted(kp_sum64)
+          bundle64 = k64.export_bundle()
+          k64.close()
+          with kproof.load_bundle_json(bundle64, trust_sdk_meta=False) as k64_cold:
+              a64 = np.linspace(1.0, 2.0, 65536, dtype=np.float64)
+              got64 = k64_cold.run_parallel(x=a64, n=len(a64), workers=2, reduce="sum_f64")
+              assert abs(got64 - float(np.sum(a64))) <= 1e-6 * float(np.sum(a64))
+
+          kp_f64_mix = "kernel f64mix(x: f64[n], y: f32[n], out: mut f64[n], n: len) { for i in 0..n { out[i] = exp(x[i]) + y[i]; } }"
+          with kproof.compile_untrusted(kp_f64_mix) as kmix:
+              mx = np.linspace(-2.0, 2.0, 128, dtype=np.float64)
+              my = np.linspace(0.5, 1.5, 128, dtype=np.float32)
+              mo = np.zeros(128, dtype=np.float64)
+              kmix(mx, my, mo, 128)
+              assert float(np.max(np.abs(mo - (np.exp(mx) + my.astype(np.float64))))) < 1e-12
+
+          kp_ftz = "kernel ftz(x: f32[n], out: mut f32[n], n: len) { for i in 0..n { out[i] = x[i] * 0.5; } }"
+          with kproof.compile_untrusted(kp_ftz) as kftz:
+              sub_x = np.full(64, np.float32(1e-40), dtype=np.float32)
+              sub_o = np.ones(64, dtype=np.float32)
+              kftz.run_batch([(sub_x, sub_o, 64)], workers=2, flush_denormals=True)
+              assert np.all(sub_o == 0.0)
+          print("MUSLLINUX RELEASE SMOKE PASSED:", d["library_path"])
+          EOF
+
+          for PYTAG in cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314; do
+            PYBIN="/opt/python/${PYTAG}/bin/python"
+            rm -rf build dist_raw/*
+            "$PYBIN" -m pip install --upgrade pip "setuptools>=77.0" wheel
+            KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 \
+              "$PYBIN" -m pip wheel --no-build-isolation --no-deps -w dist_raw .
+            RAW_WHL=$(ls dist_raw/*.whl | head -n 1)
+            auditwheel repair --plat musllinux_1_2_x86_64 -w dist "$RAW_WHL"
+
+            WHEEL_PATH=$(ls "$(pwd)"/dist/*-"${PYTAG}"-*.whl | head -n 1)
+            TEST_DIR=$(mktemp -d)
+            (
+              cd "$TEST_DIR"
+              "$PYBIN" -m venv .venv
+              VENV_PY="$TEST_DIR/.venv/bin/python"
+              "$VENV_PY" -m pip install --upgrade pip
+              "$VENV_PY" -m pip install "$WHEEL_PATH"
+              "$VENV_PY" -m kproof doctor
+              "$VENV_PY" /tmp/kproof_musl_release_smoke.py
+            )
+            rm -rf "$TEST_DIR"
+          done
+          rm -f /tmp/kproof_musl_release_smoke.py
+          ls -lh dist/
+
+      - name: Upload Linux musllinux_1_2 wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-wheels-musllinux
+          path: dist/*.whl
+          retention-days: 7
+
+  wheels-windows:
+    name: Windows amd64 (Python ${{ matrix.python-version }})
+    needs: preflight-and-sdist
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure Rust stable toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build Rust TCB native FFI library
+        run: cargo build --locked --release -p kproof-ffi
+
+      - name: Build Windows wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip "setuptools>=77.0" wheel numpy
+          KPROOF_REQUIRE_C_EXT=1 KPROOF_SKIP_RUST_BUILD=1 python -m pip wheel --no-build-isolation --no-deps -w dist .
+          ls -lh dist/
+
+      - name: Smoke-test Windows wheel in clean isolated venv
+        shell: bash
+        run: |
+          WHEEL_PATH=$(ls "$(pwd)"/dist/*.whl | head -n 1)
+          WHEEL_PATH=$(cygpath -w "$WHEEL_PATH")
+          TEST_DIR=$(mktemp -d)
+          cd "$TEST_DIR"
+          python -m venv .venv
+          PY="$TEST_DIR/.venv/Scripts/python.exe"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "$WHEEL_PATH"
+          "$PY" -m kproof doctor
+          cat > "$TEST_DIR/smoke.py" <<'EOF'
+          import numpy as np
+          import kproof
+
+          d = kproof.doctor()
+          assert d["fast_c_ext"] is True, f"Missing _kproof_ext in wheel: {d}"
+          assert d["abi_version"] == kproof.EXPECTED_ABI_VERSION
+
+          @kproof.kernel
+          def saxpy(x: kproof.f32["n"], y: kproof.mut_f32["n"], a: float):
+              for i in range(len(x)):
+                  y[i] = a * x[i] + y[i]
+
+          x = np.arange(1024, dtype=np.float32)
+          y = np.ones(1024, dtype=np.float32)
+          with saxpy:
+              saxpy(x, y, 2.5)
+          assert np.allclose(y, 2.5 * x + 1.0)
+
+          kp_sum64 = "kernel sum64(x: f64[n], n: len) -> f64 { let mut s = 0.0; for i in 0..n { s = s + x[i]; } return s; }"
+          k64 = kproof.compile_untrusted(kp_sum64)
+          bundle64 = k64.export_bundle()
+          k64.close()
+          with kproof.load_bundle_json(bundle64, trust_sdk_meta=False) as k64_cold:
+              a64 = np.linspace(1.0, 2.0, 65536, dtype=np.float64)
+              got64 = k64_cold.run_parallel(x=a64, n=len(a64), workers=2, reduce="sum_f64")
+              assert abs(got64 - float(np.sum(a64))) <= 1e-6 * float(np.sum(a64))
+
+          kp_cmp = "kernel fcmp(x: f32[n], out: mut f32[n], n: len) -> u64 { for i in 0..n { if x[i] > 500.0 { emit(out, x[i]); } } }"
+          with kproof.compile_untrusted(kp_cmp) as kcmp:
+              cx = np.arange(65536, dtype=np.float32)
+              cout = np.zeros(65536, dtype=np.float32)
+              assert int(kcmp(cx, cout, 65536, parallel=True)) == int(np.sum(cx > 500.0))
+
+          kp_f64_mix = "kernel f64mix(x: f64[n], y: f32[n], out: mut f64[n], n: len) { for i in 0..n { out[i] = exp(x[i]) + y[i]; } }"
+          with kproof.compile_untrusted(kp_f64_mix) as kmix:
+              mx = np.linspace(-2.0, 2.0, 128, dtype=np.float64)
+              my = np.linspace(0.5, 1.5, 128, dtype=np.float32)
+              mo = np.zeros(128, dtype=np.float64)
+              kmix(mx, my, mo, 128)
+              assert float(np.max(np.abs(mo - (np.exp(mx) + my.astype(np.float64))))) < 1e-12
+
+          kp_ftz = "kernel ftz(x: f32[n], out: mut f32[n], n: len) { for i in 0..n { out[i] = x[i] * 0.5; } }"
+          with kproof.compile_untrusted(kp_ftz) as kftz:
+              sub_x = np.full(64, np.float32(1e-40), dtype=np.float32)
+              sub_o = np.ones(64, dtype=np.float32)
+              kftz.run_batch([(sub_x, sub_o, 64)], workers=2, flush_denormals=True)
+              assert np.all(sub_o == 0.0)
+          print("WINDOWS RELEASE SMOKE PASSED:", d["library_path"])
+          EOF
+          "$PY" "$TEST_DIR/smoke.py"
+
+      - name: Upload Windows wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-wheel-windows-py${{ matrix.python-version }}
+          path: dist/*.whl
+          retention-days: 7
+
+  sdk-linux:
+    name: Linux x86-64 CLI & C/C++20 SDK Archive (glibc 2.28+)
+    needs: preflight-and-sdist
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64@sha256:abd77986c6958026d45b80ce7c02316cc27861391c8b2825fc618750834d1d6c # 2026.12.05-3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build, verify & archive Linux CLI + C/C++20 SDK
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kproof-cli -p kproof-qa -p kproof-ffi
+          target/release/kproof-qa negative-suite
+          g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+            -Icrates/kproof-ffi/include examples/c_integration/main_cpp20.cpp \
+            -Ltarget/release -lkproof_ffi -Wl,-rpath,"$(pwd)/target/release" \
+            -o /tmp/kproof_cpp20_release_smoke
+          /tmp/kproof_cpp20_release_smoke
+          rm -f /tmp/kproof_cpp20_release_smoke
+
+          VER=$(/opt/python/cp312-cp312/bin/python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
+          PKG="kproof-${VER}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist_sdk/${PKG}/bin" "dist_sdk/${PKG}/lib" "dist_sdk/${PKG}/include"
+          cp target/release/kproof "dist_sdk/${PKG}/bin/"
+          cp target/release/libkproof_ffi.so "dist_sdk/${PKG}/lib/"
+          cp crates/kproof-ffi/include/kproof.h crates/kproof-ffi/include/kproof.hpp "dist_sdk/${PKG}/include/"
+          cp LICENSE LICENSE-AGPL-3.0 COMMERCIAL-LICENSE.md SPEC.md README.md "dist_sdk/${PKG}/"
+          mkdir -p dist_archives
+          tar -C dist_sdk -czf "dist_archives/${PKG}.tar.gz" "${PKG}"
+          ls -lh dist_archives/
+
+      - name: Upload Linux CLI & C/C++20 SDK archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-sdk-linux
+          path: dist_archives/*.tar.gz
+          retention-days: 7
+
+  sdk-windows:
+    name: Windows x86-64 CLI & C/C++20 SDK Archive (MSVC)
+    needs: preflight-and-sdist
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure Rust stable toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build, verify & archive Windows CLI + C/C++20 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kproof-cli -p kproof-qa -p kproof-ffi
+          target/release/kproof-qa.exe negative-suite
+
+      - name: Compile & run C++20 SDK smoke test with MSVC cl.exe
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cl /O2 /std:c++20 /EHsc /W4 /nologo /Icrates\kproof-ffi\include examples\c_integration\main_cpp20.cpp /Fe:target\release\kproof_cpp20_release_smoke.exe target\release\kproof_ffi.dll.lib
+          target\release\kproof_cpp20_release_smoke.exe
+          del /q target\release\kproof_cpp20_release_smoke.exe main_cpp20.obj
+
+      - name: Archive Windows CLI + C/C++20 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
+          PKG="kproof-${VER}-x86_64-pc-windows-msvc"
+          mkdir -p "dist_sdk/${PKG}/bin" "dist_sdk/${PKG}/lib" "dist_sdk/${PKG}/include" dist_archives
+          cp target/release/kproof.exe "dist_sdk/${PKG}/bin/"
+          cp target/release/kproof_ffi.dll target/release/kproof_ffi.dll.lib "dist_sdk/${PKG}/lib/"
+          cp crates/kproof-ffi/include/kproof.h crates/kproof-ffi/include/kproof.hpp "dist_sdk/${PKG}/include/"
+          cp LICENSE LICENSE-AGPL-3.0 COMMERCIAL-LICENSE.md SPEC.md README.md "dist_sdk/${PKG}/"
+          python -c "import pathlib, shutil; shutil.make_archive('dist_archives/${PKG}', 'zip', 'dist_sdk', '${PKG}')"
+          ls -lh dist_archives/
+
+      - name: Upload Windows CLI & C/C++20 SDK archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kproof-sdk-windows
+          path: dist_archives/*.zip
+          retention-days: 7
+
+  publish-testpypi:
+    name: Publish Wheels to TestPyPI (OIDC Trusted Publishing)
+    needs: [preflight-and-sdist, wheels-linux, wheels-musllinux, wheels-windows]
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/kproof
+    permissions:
+      id-token: write
+    steps:
+      - name: Download prebuilt wheel distributions only (no sdist)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kproof-wheel*
+          path: pypi-dist
+          merge-multiple: true
+
+      - name: Verify 12 prebuilt wheels (zero sdist) and checksums
+        run: |
+          ls -lh pypi-dist/
+          COUNT=$(ls -1 pypi-dist/*.whl | wc -l)
+          echo "Wheel files: $COUNT"
+          test "$COUNT" -eq 12
+          ! ls pypi-dist/*.tar.gz 2>/dev/null
+          sha256sum pypi-dist/*
+
+      - name: Publish wheels to TestPyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-dist/
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  publish-pypi:
+    name: Publish Wheels to PyPI (OIDC Trusted Publishing — v* tag push only)
+    needs: [preflight-and-sdist, wheels-linux, wheels-musllinux, wheels-windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/kproof
+    permissions:
+      id-token: write
+    steps:
+      - name: Download prebuilt wheel distributions only (no sdist)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kproof-wheel*
+          path: pypi-dist
+          merge-multiple: true
+
+      - name: Verify 12 prebuilt wheels (zero sdist) and checksums
+        run: |
+          ls -lh pypi-dist/
+          COUNT=$(ls -1 pypi-dist/*.whl | wc -l)
+          echo "Wheel files: $COUNT"
+          test "$COUNT" -eq 12
+          ! ls pypi-dist/*.tar.gz 2>/dev/null
+          sha256sum pypi-dist/*
+
+      - name: Publish wheels to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-dist/
+          attestations: true
+
+  github-release:
+    name: Create GitHub Release with Wheels, CLI/C SDK Archives, sdist & SHA256SUMS
+    needs: [publish-pypi, sdk-linux, sdk-windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download all release artifacts (wheels, CLI/C SDK archives, sdist)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          (cd release-dist && sha256sum *.whl *.tar.gz *.zip > SHA256SUMS.txt)
+          gh release create "$TAG_NAME" release-dist/* \
+            --title "kproof $TAG_NAME" \
+            --generate-notes

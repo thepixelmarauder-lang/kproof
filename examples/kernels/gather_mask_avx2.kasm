@@ -1,0 +1,89 @@
+# Phase 4: Dynamic Bounds-Narrowed Indirect Gather (`table[indices[i] & (table_len - 1)]`)
+# Showcases TCB v0.4 algebraic bitmask narrowing (spatial hash / ECS sparse-set safe lookup).
+kernel gather_mask_avx2
+abi portable
+features avx2
+fp rel(1e-3, 1e-3)
+returns f32
+
+region indices ro elem=4 len=idx_len
+region table ro elem=4 len=table_len
+
+param ctx ctx {
+  +0 indices ptr(indices)
+  +8 table ptr(table)
+  +16 idx_len u64(0..=1073741824)
+  +24 table_len u64(0..=1073741824)
+}
+
+entry:
+  vzero xmm0
+  vzero xmm1
+  vzero xmm2
+  vzero xmm3
+  ld64 tmp0, [arg0 + 0]
+  ld64 tmp1, [arg0 + 8]
+  ld64 arg1, [arg0 + 16]
+  ld64 arg2, [arg0 + 24]
+  test arg2, arg2
+  je done
+  sub arg2, 1
+  xor0 arg3
+
+unroll4_hdr:
+  @inv reg tmp0 = ptr(indices, 0)
+  @inv reg tmp1 = ptr(table, 0)
+  @inv reg arg1 = eq(idx_len)
+  @inv reg arg2 = eqsub(table_len, 1)
+  @inv reg arg3 = scalar
+  @inv vec 0, 1, 2, 3
+  @inv fact arg3 <= idx_len
+  @inv var idx_len - arg3
+  lea ret0, [arg3 + 4]
+  cmp ret0, arg1
+  ja reduce4
+  ld32 ret0, [tmp0 + arg3*4]
+  and ret0, arg2
+  vmovss xmm4, [tmp1 + ret0*4]
+  vaddss xmm0, xmm0, xmm4
+  ld32 ret0, [tmp0 + arg3*4 + 4]
+  and ret0, arg2
+  vmovss xmm5, [tmp1 + ret0*4]
+  vaddss xmm1, xmm1, xmm5
+  ld32 ret0, [tmp0 + arg3*4 + 8]
+  and ret0, arg2
+  vmovss xmm4, [tmp1 + ret0*4]
+  vaddss xmm2, xmm2, xmm4
+  ld32 ret0, [tmp0 + arg3*4 + 12]
+  and ret0, arg2
+  vmovss xmm5, [tmp1 + ret0*4]
+  vaddss xmm3, xmm3, xmm5
+  add arg3, 4
+  jmp unroll4_hdr
+
+reduce4:
+  vaddss xmm0, xmm0, xmm1
+  vaddss xmm2, xmm2, xmm3
+  vaddss xmm0, xmm0, xmm2
+
+tail_hdr:
+  @inv reg tmp0 = ptr(indices, 0)
+  @inv reg tmp1 = ptr(table, 0)
+  @inv reg arg1 = eq(idx_len)
+  @inv reg arg2 = eqsub(table_len, 1)
+  @inv reg arg3 = scalar
+  @inv vec 0
+  @inv fact arg3 <= idx_len
+  @inv var idx_len - arg3
+  cmp arg3, arg1
+  jae done
+  ld32 ret0, [tmp0 + arg3*4]
+  and ret0, arg2
+  vmovss xmm4, [tmp1 + ret0*4]
+  vaddss xmm0, xmm0, xmm4
+  add arg3, 1
+  jmp tail_hdr
+
+done:
+  vzeroupper
+  ret

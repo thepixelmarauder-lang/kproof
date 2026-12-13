@@ -1,0 +1,20 @@
+[package]
+name = "kproof-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Content-addressed persistent verified kernel cache with mandatory live kproof-verify re-verification (#![forbid(unsafe_code)])."
+
+[dependencies]
+kproof-spec.workspace = true
+kproof-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

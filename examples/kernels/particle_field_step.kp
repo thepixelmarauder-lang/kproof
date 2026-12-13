@@ -1,0 +1,52 @@
+# Fused 3D Particle Force-Field + Drag + Floor Bounce + Speed Clamp Integrator
+max_bytes 16384
+kernel particle_field_step(
+    px: mut f32[n], py: mut f32[n], pz: mut f32[n],
+    vx: mut f32[n], vy: mut f32[n], vz: mut f32[n],
+    n: len,
+    dt: f32,
+    gravity: f32,
+    drag: f32,
+    attractor_k: f32,
+    floor_y: f32,
+    restitution: f32,
+    max_speed: f32,
+) {
+    for i in 0..n {
+        let x = px[i]
+        let y = py[i]
+        let z = pz[i]
+
+        # Smooth inverse-square attractor toward origin (0, 2, 0)
+        let dy_a = 2.0 - y
+        let inv_r = rsqrt(x * x + dy_a * dy_a + z * z + 0.25)
+        let f_scale = attractor_k * inv_r * inv_r * inv_r * dt
+
+        let mut nvx = (vx[i] - x * f_scale) * drag
+        let mut nvy = (vy[i] + dy_a * f_scale + gravity * dt) * drag
+        let mut nvz = (vz[i] - z * f_scale) * drag
+
+        # Speed clamp
+        let spd2 = nvx * nvx + nvy * nvy + nvz * nvz
+        let inv_spd = rsqrt(max(spd2, 1.0e-12))
+        let scale = select(spd2 > max_speed * max_speed, max_speed * inv_spd, 1.0)
+        nvx = nvx * scale
+        nvy = nvy * scale
+        nvz = nvz * scale
+
+        let nx = x + nvx * dt
+        let ny_raw = y + nvy * dt
+        let nz = z + nvz * dt
+
+        # Branchless floor collision + restitution bounce
+        let ny = max(ny_raw, floor_y)
+        nvy = select(ny_raw < floor_y, abs(nvy) * restitution, nvy)
+
+        px[i] = nx
+        py[i] = ny
+        pz[i] = nz
+        vx[i] = nvx
+        vy[i] = nvy
+        vz[i] = nvz
+    }
+}

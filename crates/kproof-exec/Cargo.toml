@@ -1,0 +1,24 @@
+[package]
+name = "kproof-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "W^X executable page loader, guard-paged buffers, CPU tier dispatcher, and scoped MXCSR FTZ/DAZ runtime for verified kproof kernels."
+
+[dependencies]
+kproof-spec.workspace = true
+kproof-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "code_asm"] }
+rand.workspace = true

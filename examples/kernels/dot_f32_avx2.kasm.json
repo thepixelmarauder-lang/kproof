@@ -1,0 +1,109 @@
+{
+  "contract": {
+    "name": "dot_f32_avx2",
+    "abi": "Win64",
+    "required_features": ["Avx2", "Fma"],
+    "fp_policy": { "mode": "MaxRelErr", "rel": 0.0005, "abs": 0.001 },
+    "params": [
+      { "name": "a", "kind": { "type": "Ptr", "region": "r0" } },
+      { "name": "b", "kind": { "type": "Ptr", "region": "r1" } },
+      { "name": "len", "kind": { "type": "Scalar", "bits": 64, "min_u64": 0, "max_u64": 1073741824 } }
+    ],
+    "regions": [
+      { "id": "r0", "perm": "ReadOnly", "elem_size": 4, "len_param": "len" },
+      { "id": "r1", "perm": "ReadOnly", "elem_size": 4, "len_param": "len" }
+    ],
+    "returns": { "type": "Float32" }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        { "op": "VecZero", "width": "W256", "dst": 0 },
+        { "op": "XorZero", "reg": "r9" },
+        { "op": "CmpImm64", "lhs": "r8", "imm": 32 },
+        { "op": "Jcc", "cond": "b", "target": "tail_hdr" },
+        { "op": "VecZero", "width": "W256", "dst": 1 },
+        { "op": "VecZero", "width": "W256", "dst": 2 },
+        { "op": "VecZero", "width": "W256", "dst": 3 },
+        { "op": "Lea64", "dst": "r10", "mem": { "base": "r8", "disp": -31 } }
+      ]
+    },
+    {
+      "label": "vec_hdr",
+      "invariant": {
+        "regs": {
+          "rcx": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "rdx": { "kind": "PtrConst", "region": "r1", "offset_bytes": 0 },
+          "r8": { "kind": "EqParam", "param": "len" },
+          "r9": { "kind": "Scalar" },
+          "r10": { "kind": "EqParamSub", "param": "len", "delta": 31 }
+        },
+        "vec_regs": [0, 1, 2, 3],
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r9", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r9" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r9", "rhs": "r10" },
+        { "op": "Jcc", "cond": "ae", "target": "reduce" },
+        { "op": "VmovupsLoad", "width": "W256", "dst": 4, "mem": { "base": "rcx", "index": ["r9", 4], "disp": 0 } },
+        { "op": "Vfmadd231psMem", "width": "W256", "dst": 0, "src1": 4, "mem": { "base": "rdx", "index": ["r9", 4], "disp": 0 } },
+        { "op": "VmovupsLoad", "width": "W256", "dst": 5, "mem": { "base": "rcx", "index": ["r9", 4], "disp": 32 } },
+        { "op": "Vfmadd231psMem", "width": "W256", "dst": 1, "src1": 5, "mem": { "base": "rdx", "index": ["r9", 4], "disp": 32 } },
+        { "op": "VmovupsLoad", "width": "W256", "dst": 4, "mem": { "base": "rcx", "index": ["r9", 4], "disp": 64 } },
+        { "op": "Vfmadd231psMem", "width": "W256", "dst": 2, "src1": 4, "mem": { "base": "rdx", "index": ["r9", 4], "disp": 64 } },
+        { "op": "VmovupsLoad", "width": "W256", "dst": 5, "mem": { "base": "rcx", "index": ["r9", 4], "disp": 96 } },
+        { "op": "Vfmadd231psMem", "width": "W256", "dst": 3, "src1": 5, "mem": { "base": "rdx", "index": ["r9", 4], "disp": 96 } },
+        { "op": "AddImm64", "dst": "r9", "imm": 32 },
+        { "op": "Jmp", "target": "vec_hdr" }
+      ]
+    },
+    {
+      "label": "reduce",
+      "insns": [
+        { "op": "Vaddps", "width": "W256", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "Vaddps", "width": "W256", "dst": 2, "src1": 2, "src2": 3 },
+        { "op": "Vaddps", "width": "W256", "dst": 0, "src1": 0, "src2": 2 },
+        { "op": "Vextractf128", "dst": 1, "src": 0, "imm": 1 },
+        { "op": "Vaddps", "width": "W128", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "Vmovshdup", "width": "W128", "dst": 1, "src": 0 },
+        { "op": "Vaddps", "width": "W128", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "Vmovhlps", "dst": 1, "src1": 1, "src2": 0 },
+        { "op": "Vaddss", "dst": 0, "src1": 0, "src2": 1 }
+      ]
+    },
+    {
+      "label": "tail_hdr",
+      "invariant": {
+        "regs": {
+          "rcx": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "rdx": { "kind": "PtrConst", "region": "r1", "offset_bytes": 0 },
+          "r8": { "kind": "EqParam", "param": "len" },
+          "r9": { "kind": "Scalar" }
+        },
+        "vec_regs": [0],
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r9", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r9" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r9", "rhs": "r8" },
+        { "op": "Jcc", "cond": "ae", "target": "done" },
+        { "op": "VmovssLoad", "dst": 1, "mem": { "base": "rcx", "index": ["r9", 4], "disp": 0 } },
+        { "op": "Vfmadd231ssMem", "dst": 0, "src1": 1, "mem": { "base": "rdx", "index": ["r9", 4], "disp": 0 } },
+        { "op": "AddImm64", "dst": "r9", "imm": 1 },
+        { "op": "Jmp", "target": "tail_hdr" }
+      ]
+    },
+    {
+      "label": "done",
+      "insns": [
+        { "op": "Vzeroupper" },
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "kproof",
+  "scopeName": "source.kproof",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#strings" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.kproof",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.kproof",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(kernel|fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.kproof" },
+            "2": { "name": "entity.name.function.kproof" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.kproof",
+          "match": "\\b(for|in|if|else|break|return)\\b"
+        },
+        {
+          "name": "keyword.declaration.kproof",
+          "match": "\\b(kernel|fn|let|mut)\\b"
+        },
+        {
+          "name": "keyword.other.directive.kproof",
+          "match": "\\b(max_bytes|align|as)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.kproof",
+          "match": "\\b(and|or|not)\\b"
+        },
+        {
+          "name": "constant.language.boolean.kproof",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.kproof",
+          "match": "\\b(f32|f64|u32|u64|u8|i32|i64|len|bool|void)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.kproof",
+          "match": "\\b(select|emit|emit_if|gather_masked|scatter_add_masked|abs|sqrt|rsqrt|rcp|min|max|clamp|fma|lerp|floor|ceil|round|trunc|copysign|isnan|isinf|exp|exp2|log|log2|sin|cos|tanh|sigmoid|erf|pow|norm_pdf|norm_cdf|to_f32|to_i32|u32_add|u32_sub|u32_mul|u32_and|u32_or|u32_xor|u32_shl|u32_shr)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.kproof",
+          "match": "\\b0x[0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.kproof",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b|\\b[0-9][0-9_]*[eE][+-]?[0-9_]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.kproof",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.kproof",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.kproof",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.kproof",
+          "match": "->|\\.\\.|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^~!<>:=]"
+        }
+      ]
+    }
+  }
+}

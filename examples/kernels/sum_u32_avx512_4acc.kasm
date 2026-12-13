@@ -1,0 +1,88 @@
+# Phase 4: 4-accumulator AVX-512 u32 sum with software prefetch (ABI-neutral portable KASM)
+# Fixes v0.3's 0.88x 1M-element gap via 4 independent ZMM accumulators (32 u32s = 128B/iter) + prefetcht0.
+kernel sum_u32_avx512_4acc
+abi portable
+features avx2, avx512f, avx512vl
+fp exact
+returns u64
+
+region r0 ro elem=4 len=len
+param ptr ptr(r0)
+param len u64(0..=1073741824)
+
+entry:
+  xor0 ret0
+  xor0 tmp2
+  vzero zmm0
+  vzero zmm1
+  vzero zmm2
+  vzero zmm3
+
+vec_hdr:
+  @inv reg ret0 = scalar
+  @inv reg arg0 = ptr(r0, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg tmp2 = scalar
+  @inv vec 0, 1, 2, 3
+  @inv fact tmp2 <= len
+  @inv var len - tmp2
+  lea tmp0, [tmp2 + 32]
+  cmp tmp0, arg1
+  ja vec8_hdr
+  prefetcht0 [arg0 + tmp2*4 + 512]
+  vpmovzxdq zmm4, [arg0 + tmp2*4]
+  vpmovzxdq zmm5, [arg0 + tmp2*4 + 32]
+  vpaddq zmm0, zmm0, zmm4
+  vpaddq zmm1, zmm1, zmm5
+  vpmovzxdq zmm16, [arg0 + tmp2*4 + 64]
+  vpmovzxdq zmm17, [arg0 + tmp2*4 + 96]
+  vpaddq zmm2, zmm2, zmm16
+  vpaddq zmm3, zmm3, zmm17
+  add tmp2, 32
+  jmp vec_hdr
+
+vec8_hdr:
+  @inv reg ret0 = scalar
+  @inv reg arg0 = ptr(r0, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg tmp2 = scalar
+  @inv vec 0, 1, 2, 3
+  @inv fact tmp2 <= len
+  @inv var len - tmp2
+  lea tmp0, [tmp2 + 8]
+  cmp tmp0, arg1
+  ja reduce
+  vpmovzxdq zmm4, [arg0 + tmp2*4]
+  vpaddq zmm0, zmm0, zmm4
+  add tmp2, 8
+  jmp vec8_hdr
+
+reduce:
+  vpaddq zmm0, zmm0, zmm1
+  vpaddq zmm2, zmm2, zmm3
+  vpaddq zmm0, zmm0, zmm2
+  vextracti64x4 ymm1, zmm0, 1
+  vpaddq ymm0, ymm0, ymm1
+  vextracti128 xmm1, ymm0, 1
+  vpaddq xmm0, xmm0, xmm1
+  vpsrldq xmm1, xmm0, 8
+  vpaddq xmm0, xmm0, xmm1
+  vmovq ret0, xmm0
+
+tail_hdr:
+  @inv reg ret0 = scalar
+  @inv reg arg0 = ptr(r0, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg tmp2 = scalar
+  @inv fact tmp2 <= len
+  @inv var len - tmp2
+  cmp tmp2, arg1
+  jae done
+  ld32 tmp0, [arg0 + tmp2*4]
+  add ret0, tmp0
+  add tmp2, 1
+  jmp tail_hdr
+
+done:
+  vzeroupper
+  ret

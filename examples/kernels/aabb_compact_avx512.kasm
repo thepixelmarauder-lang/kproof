@@ -1,0 +1,152 @@
+# Phase 4: AVX-512 vpcompressd 3D AABB Stream Compaction (ABI-neutral portable KASM)
+# Outputs ONLY matching entity IDs densely into out_ids[0..count], proven memory-safe via
+# verified monotonic write_idx <= read_idx + tight 16-bit popcnt(k1) bounds + 6 pinned GPRs.
+kernel aabb_compact_avx512
+abi portable
+features avx2, avx512f, avx512vl, popcnt
+fp exact
+returns u64
+
+region min_x ro elem=4 len=len
+region min_y ro elem=4 len=len
+region min_z ro elem=4 len=len
+region max_x ro elem=4 len=len
+region max_y ro elem=4 len=len
+region max_z ro elem=4 len=len
+region entity_ids ro elem=4 len=len
+region out_ids rw elem=4 len=len disjoint=min_x,min_y,min_z,max_x,max_y,max_z,entity_ids
+
+param ctx ctx {
+  +0 min_x ptr(min_x)
+  +8 min_y ptr(min_y)
+  +16 min_z ptr(min_z)
+  +24 max_x ptr(max_x)
+  +32 max_y ptr(max_y)
+  +40 max_z ptr(max_z)
+  +48 entity_ids ptr(entity_ids)
+  +56 out_ids ptr(out_ids)
+  +64 len u64(0..=1073741824)
+  +72 q_min_x f32
+  +76 q_min_y f32
+  +80 q_min_z f32
+  +84 q_max_x f32
+  +88 q_max_y f32
+  +92 q_max_z f32
+}
+
+entry:
+  push saved0
+  push saved1
+  push saved2
+  push saved3
+  push saved4
+  push saved5
+  ld64 saved0, [arg0 + 0]
+  ld64 saved1, [arg0 + 8]
+  ld64 saved2, [arg0 + 16]
+  ld64 saved3, [arg0 + 24]
+  ld64 saved4, [arg0 + 32]
+  ld64 saved5, [arg0 + 40]
+  ld64 tmp0, [arg0 + 48]
+  ld64 tmp1, [arg0 + 56]
+  ld64 arg1, [arg0 + 64]
+  vbroadcastss zmm0, [arg0 + 72]
+  vbroadcastss zmm1, [arg0 + 84]
+  vbroadcastss zmm2, [arg0 + 76]
+  vbroadcastss zmm3, [arg0 + 88]
+  vbroadcastss zmm4, [arg0 + 80]
+  vbroadcastss zmm5, [arg0 + 92]
+  xor0 arg2
+  xor0 arg3
+
+vec_hdr:
+  @inv reg saved0 = ptr(min_x, 0)
+  @inv reg saved1 = ptr(min_y, 0)
+  @inv reg saved2 = ptr(min_z, 0)
+  @inv reg saved3 = ptr(max_x, 0)
+  @inv reg saved4 = ptr(max_y, 0)
+  @inv reg saved5 = ptr(max_z, 0)
+  @inv reg tmp0 = ptr(entity_ids, 0)
+  @inv reg tmp1 = ptr(out_ids, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg arg2 = scalar
+  @inv reg arg3 = scalar
+  @inv vec 0, 1, 2, 3, 4, 5
+  @inv stack saved0, saved1, saved2, saved3, saved4, saved5
+  @inv fact arg2 <= len
+  @inv fact arg3 <= arg2
+  @inv var len - arg2
+  lea ret0, [arg2 + 16]
+  cmp ret0, arg1
+  ja tail_hdr
+  vmovups zmm16, [saved0 + arg2*4]
+  vcmpps k1, zmm16, zmm1, 2
+  vcmpps k1{k1}, zmm0, [saved3 + arg2*4], 2
+  vmovups zmm16, [saved1 + arg2*4]
+  vcmpps k1{k1}, zmm16, zmm3, 2
+  vcmpps k1{k1}, zmm2, [saved4 + arg2*4], 2
+  vmovups zmm16, [saved2 + arg2*4]
+  vcmpps k1{k1}, zmm16, zmm5, 2
+  vcmpps k1{k1}, zmm4, [saved5 + arg2*4], 2
+  vmovdqu zmm17, [tmp0 + arg2*4]
+  vpcompressd zmm18{k1}{z}, zmm17
+  vmovdqu [tmp1 + arg3*4], zmm18
+  kmovw ret0, k1
+  popcnt32 ret0, ret0
+  add arg3, ret0
+  add arg2, 16
+  jmp vec_hdr
+
+tail_hdr:
+  @inv reg saved0 = ptr(min_x, 0)
+  @inv reg saved1 = ptr(min_y, 0)
+  @inv reg saved2 = ptr(min_z, 0)
+  @inv reg saved3 = ptr(max_x, 0)
+  @inv reg saved4 = ptr(max_y, 0)
+  @inv reg saved5 = ptr(max_z, 0)
+  @inv reg tmp0 = ptr(entity_ids, 0)
+  @inv reg tmp1 = ptr(out_ids, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg arg2 = scalar
+  @inv reg arg3 = scalar
+  @inv vec 0, 1, 2, 3, 4, 5
+  @inv stack saved0, saved1, saved2, saved3, saved4, saved5
+  @inv fact arg2 <= len
+  @inv fact arg3 <= arg2
+  @inv var len - arg2
+  cmp arg2, arg1
+  jae done
+  vbroadcastss xmm16, [saved0 + arg2*4]
+  vcmpps k1, xmm16, xmm1, 2
+  vbroadcastss xmm16, [saved3 + arg2*4]
+  vcmpps k1{k1}, xmm0, xmm16, 2
+  vbroadcastss xmm16, [saved1 + arg2*4]
+  vcmpps k1{k1}, xmm16, xmm3, 2
+  vbroadcastss xmm16, [saved4 + arg2*4]
+  vcmpps k1{k1}, xmm2, xmm16, 2
+  vbroadcastss xmm16, [saved2 + arg2*4]
+  vcmpps k1{k1}, xmm16, xmm5, 2
+  vbroadcastss xmm16, [saved5 + arg2*4]
+  vcmpps k1{k1}, xmm4, xmm16, 2
+  kmovw ret0, k1
+  and ret0, 1
+  test ret0, ret0
+  je tail_next
+  ld32 ret0, [tmp0 + arg2*4]
+  st32 [tmp1 + arg3*4], ret0
+  add arg3, 1
+
+tail_next:
+  add arg2, 1
+  jmp tail_hdr
+
+done:
+  mov ret0, arg3
+  pop saved5
+  pop saved4
+  pop saved3
+  pop saved2
+  pop saved1
+  pop saved0
+  vzeroupper
+  ret

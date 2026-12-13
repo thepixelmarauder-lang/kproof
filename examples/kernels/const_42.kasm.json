@@ -1,0 +1,18 @@
+{
+  "contract": {
+    "name": "const_42",
+    "abi": "Win64",
+    "params": [],
+    "regions": [],
+    "returns": { "type": "Scalar", "bits": 64 }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        { "op": "MovImm32", "dst": "rax", "imm": 42 },
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

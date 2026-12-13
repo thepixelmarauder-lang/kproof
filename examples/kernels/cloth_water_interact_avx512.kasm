@@ -1,0 +1,159 @@
+# Phase 4: Fused Single-Pass Cloth + Water Surface Interaction + Splash Compaction (AVX-512)
+# Fuses 3 physics passes into ONE verified loop:
+#   1. Gravity + Verlet/Euler vertical step (`vel_y += g*dt`, `pos_y += vel_y*dt`)
+#   2. Water submersion buoyancy & wet drag + terrain floor collision clamp (`vmaxps`/`vminps`/`vfmadd`)
+#   3. Dense `vpcompressd` compaction of ONLY splashing vertex IDs (`sub > splash_thresh`)
+kernel cloth_water_interact_avx512
+abi portable
+features avx512f, avx512vl, popcnt
+fp rel(1e-4, 1e-4)
+returns u64
+
+region pos_y rw elem=4 len=len disjoint=vel_y,water_h,terrain_h,vert_ids,out_splash_ids
+region vel_y rw elem=4 len=len disjoint=pos_y,water_h,terrain_h,vert_ids,out_splash_ids
+region water_h ro elem=4 len=len
+region terrain_h ro elem=4 len=len
+region vert_ids ro elem=4 len=len
+region out_splash_ids rw elem=4 len=len disjoint=pos_y,vel_y,water_h,terrain_h,vert_ids
+
+param ctx ctx {
+  +0 pos_y ptr(pos_y)
+  +8 vel_y ptr(vel_y)
+  +16 water_h ptr(water_h)
+  +24 terrain_h ptr(terrain_h)
+  +32 vert_ids ptr(vert_ids)
+  +40 out_splash_ids ptr(out_splash_ids)
+  +48 len u64(0..=1073741824)
+  +56 gravity_dt f32
+  +60 dt f32
+  +64 buoyancy_dt f32
+  +68 drag_k f32
+  +72 zero_f f32
+  +76 one_f f32
+  +80 splash_thresh f32
+}
+
+entry:
+  push saved0
+  push saved1
+  push saved2
+  push saved3
+  push saved4
+  push saved5
+  ld64 saved0, [arg0 + 0]
+  ld64 saved1, [arg0 + 8]
+  ld64 saved2, [arg0 + 16]
+  ld64 saved3, [arg0 + 24]
+  ld64 saved4, [arg0 + 32]
+  ld64 saved5, [arg0 + 40]
+  ld64 arg1, [arg0 + 48]
+  vbroadcastss zmm0, [arg0 + 56]
+  vbroadcastss zmm1, [arg0 + 60]
+  vbroadcastss zmm2, [arg0 + 64]
+  vbroadcastss zmm3, [arg0 + 68]
+  vbroadcastss zmm4, [arg0 + 72]
+  vbroadcastss zmm5, [arg0 + 76]
+  vbroadcastss zmm21, [arg0 + 80]
+  xor0 arg2
+  xor0 arg3
+
+vec_hdr:
+  @inv reg saved0 = ptr(pos_y, 0)
+  @inv reg saved1 = ptr(vel_y, 0)
+  @inv reg saved2 = ptr(water_h, 0)
+  @inv reg saved3 = ptr(terrain_h, 0)
+  @inv reg saved4 = ptr(vert_ids, 0)
+  @inv reg saved5 = ptr(out_splash_ids, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg arg2 = scalar
+  @inv reg arg3 = scalar
+  @inv vec 0, 1, 2, 3, 4, 5, 21
+  @inv stack saved0, saved1, saved2, saved3, saved4, saved5
+  @inv fact arg2 <= len
+  @inv fact arg3 <= arg2
+  @inv var len - arg2
+  lea ret0, [arg2 + 16]
+  cmp ret0, arg1
+  ja tail_hdr
+  vmovups zmm16, [saved1 + arg2*4]
+  vaddps zmm16, zmm16, zmm0
+  vmovups zmm17, [saved0 + arg2*4]
+  vfmadd231ps zmm17, zmm16, zmm1
+  vmovups zmm18, [saved2 + arg2*4]
+  vsubps zmm18, zmm18, zmm17
+  vmaxps zmm18, zmm18, zmm4
+  vminps zmm18, zmm18, zmm5
+  vmulps zmm19, zmm18, zmm3
+  vsubps zmm20, zmm5, zmm19
+  vmulps zmm16, zmm16, zmm20
+  vfmadd231ps zmm16, zmm18, zmm2
+  vmovups [saved1 + arg2*4], zmm16
+  vmovups zmm19, [saved3 + arg2*4]
+  vmaxps zmm17, zmm17, zmm19
+  vmovups [saved0 + arg2*4], zmm17
+  vcmpps k1, zmm18, zmm21, 14
+  vmovdqu zmm19, [saved4 + arg2*4]
+  vpcompressd zmm20{k1}{z}, zmm19
+  vmovdqu [saved5 + arg3*4], zmm20
+  kmovw ret0, k1
+  popcnt32 ret0, ret0
+  add arg3, ret0
+  add arg2, 16
+  jmp vec_hdr
+
+tail_hdr:
+  @inv reg saved0 = ptr(pos_y, 0)
+  @inv reg saved1 = ptr(vel_y, 0)
+  @inv reg saved2 = ptr(water_h, 0)
+  @inv reg saved3 = ptr(terrain_h, 0)
+  @inv reg saved4 = ptr(vert_ids, 0)
+  @inv reg saved5 = ptr(out_splash_ids, 0)
+  @inv reg arg1 = eq(len)
+  @inv reg arg2 = scalar
+  @inv reg arg3 = scalar
+  @inv vec 0, 1, 2, 3, 4, 5, 21
+  @inv stack saved0, saved1, saved2, saved3, saved4, saved5
+  @inv fact arg2 <= len
+  @inv fact arg3 <= arg2
+  @inv var len - arg2
+  cmp arg2, arg1
+  jae done
+  vmovss xmm16, [saved1 + arg2*4]
+  vaddss xmm16, xmm16, xmm0
+  vmovss xmm17, [saved0 + arg2*4]
+  vfmadd231ss xmm17, xmm16, xmm1
+  vmovss xmm18, [saved2 + arg2*4]
+  vsubss xmm18, xmm18, xmm17
+  vmaxss xmm18, xmm18, xmm4
+  vminss xmm18, xmm18, xmm5
+  vmulss xmm19, xmm18, xmm3
+  vsubss xmm20, xmm5, xmm19
+  vmulss xmm16, xmm16, xmm20
+  vfmadd231ss xmm16, xmm18, xmm2
+  vmovss [saved1 + arg2*4], xmm16
+  vmovss xmm19, [saved3 + arg2*4]
+  vmaxss xmm17, xmm17, xmm19
+  vmovss [saved0 + arg2*4], xmm17
+  vcmpps k1, xmm18, xmm21, 14
+  kmovw ret0, k1
+  and ret0, 1
+  test ret0, ret0
+  je tail_next
+  ld32 ret0, [saved4 + arg2*4]
+  st32 [saved5 + arg3*4], ret0
+  add arg3, 1
+
+tail_next:
+  add arg2, 1
+  jmp tail_hdr
+
+done:
+  mov ret0, arg3
+  pop saved5
+  pop saved4
+  pop saved3
+  pop saved2
+  pop saved1
+  pop saved0
+  vzeroupper
+  ret

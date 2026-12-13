@@ -1,0 +1,36 @@
+kproof — Dual Licensing Notice
+==============================
+
+Copyright (c) 2026 kproof Contributors
+
+`kproof` is dual-licensed. You may choose EITHER of the following licenses:
+
+1. Open Source License — GNU Affero General Public License v3.0 (AGPL-3.0-only)
+   ---------------------------------------------------------------------------
+   Free for open-source projects, academic research, personal evaluation, and
+   non-proprietary use under the terms of the GNU Affero General Public License,
+   Version 3.0. See `LICENSE-AGPL-3.0` for the full license text.
+
+   Under AGPLv3, if you modify `kproof` or incorporate it into a network service,
+   SaaS application, or distributed software, you must release the complete
+   corresponding source code of your application under AGPLv3.
+
+2. Commercial / OEM License
+   ------------------------
+   If you wish to use `kproof` in proprietary software, closed-source SaaS /
+   cloud services, quantitative trading systems, internal commercial pipelines
+   without AGPLv3 source disclosure obligations, or redistribute `kproof` inside
+   commercial desktop, server, embedded, or OEM products, you must obtain a
+   Commercial License.
+
+   This includes a $0 Free Community Commercial Tier for solo developers and
+   small organizations with $100,000 USD or less in annual gross revenue and
+   external funding (own apps/SaaS, excluding OEM/SDK resale).
+
+   See `COMMERCIAL-LICENSE.md` for eligibility, tiers, terms, and contact details.
+
+Contributions
+-------------
+All external contributions to `kproof` are subject to the Contributor License
+Agreement in `CLA.md`, allowing the project to maintain dual open-source and
+commercial licensing.

@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kproof"
+version = "0.19.0"
+description = "Zero-copy, statically verified AVX-512 & AVX2 native micro-kernels for Python & NumPy"
+readme = "README.md"
+license = "AGPL-3.0-only OR LicenseRef-Commercial"
+license-files = ["LICENSE", "LICENSE-AGPL-3.0", "COMMERCIAL-LICENSE.md"]
+authors = [{ name = "kproof Contributors" }]
+requires-python = ">=3.11"
+keywords = [
+    "simd",
+    "avx512",
+    "avx2",
+    "static-verification",
+    "jit",
+    "numpy",
+    "kernels",
+    "x86-64",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = ["numpy>=1.21"]
+
+[project.urls]
+Homepage = "https://github.com/thepixelmarauder-lang/kproof"
+Repository = "https://github.com/thepixelmarauder-lang/kproof"
+Issues = "https://github.com/thepixelmarauder-lang/kproof/issues"
+Changelog = "https://github.com/thepixelmarauder-lang/kproof/blob/master/CHANGELOG.md"
+Security = "https://github.com/thepixelmarauder-lang/kproof/blob/master/SECURITY.md"
+
+[project.optional-dependencies]
+bench = ["cython>=3.0"]
+
+[project.scripts]
+kproof = "kproof.__main__:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["kproof"]
+
+[tool.setuptools.package-data]
+kproof = ["*.so", "*.dll", "*.dylib", "*.pyd", "py.typed"]

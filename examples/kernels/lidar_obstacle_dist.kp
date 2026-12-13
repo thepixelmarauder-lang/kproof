@@ -1,0 +1,26 @@
+# 3D LiDAR Point-Cloud Obstacle Distance & Danger Scoring (Depth-2 Verified Nested Loop)
+# Computes exact Euclidean distance from N 3D points to M axis-aligned 3D bounding boxes.
+max_bytes 8192
+kernel lidar_obstacle_dist(
+    px: f32[n], py: f32[n], pz: f32[n],
+    bx: f32[m], by: f32[m], bz: f32[m],
+    hx: f32[m], hy: f32[m], hz: f32[m],
+    out_dist: mut f32[n],
+    n: len,
+    m: len(0..=4096),
+) {
+    for i in 0..n {
+        let x = px[i]
+        let y = py[i]
+        let z = pz[i]
+        let mut best = 1.0e9
+        for s in 0..m {
+            let dx = max(abs(x - bx[s]) - hx[s], 0.0)
+            let dy = max(abs(y - by[s]) - hy[s], 0.0)
+            let dz = max(abs(z - bz[s]) - hz[s], 0.0)
+            let d2 = dx * dx + dy * dy + dz * dz
+            best = min(best, d2)
+        }
+        out_dist[i] = sqrt(best)
+    }
+}

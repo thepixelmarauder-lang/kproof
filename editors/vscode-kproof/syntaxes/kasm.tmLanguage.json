@@ -1,0 +1,79 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "kproof-asm",
+  "scopeName": "source.kasm",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#directives" },
+    { "include": "#labels" },
+    { "include": "#registers" },
+    { "include": "#mnemonics" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.semicolon.kasm",
+          "match": "(;|//).*$"
+        }
+      ]
+    },
+    "directives": {
+      "patterns": [
+        {
+          "name": "keyword.control.directive.kasm",
+          "match": "(^|\\s)([.@][A-Za-z_][A-Za-z0-9_]*)"
+        }
+      ]
+    },
+    "labels": {
+      "patterns": [
+        {
+          "name": "entity.name.function.label.kasm",
+          "match": "^\\s*[A-Za-z_.][A-Za-z0-9_.]*:"
+        }
+      ]
+    },
+    "registers": {
+      "patterns": [
+        {
+          "name": "variable.other.register.vector.kasm",
+          "match": "\\b([xyz]mm([0-9]|[12][0-9]|3[01])|k[0-7])\\b"
+        },
+        {
+          "name": "variable.other.register.gpr.kasm",
+          "match": "\\b(r(ax|bx|cx|dx|si|di|bp|sp|8|9|1[0-5])|e(ax|bx|cx|dx|si|di|bp|sp)|r(8|9|1[0-5])[dwb]|[abcd][lhx]|sil|dil|bpl|spl)\\b"
+        }
+      ]
+    },
+    "mnemonics": {
+      "patterns": [
+        {
+          "name": "keyword.mnemonic.control.kasm",
+          "match": "^\\s*(ret|jmp|je|jne|jz|jnz|jl|jle|jg|jge|jb|jbe|ja|jae|cmp|test|nop)\\b"
+        },
+        {
+          "name": "keyword.mnemonic.simd.kasm",
+          "match": "^\\s*(v[a-z0-9]+|k[a-z0-9]+)\\b"
+        },
+        {
+          "name": "keyword.mnemonic.scalar.kasm",
+          "match": "^\\s*(mov[a-z]*|lea|add|sub|imul|and|or|xor|shl|shr|sar|inc|dec|push|pop|cmov[a-z]+|set[a-z]+|bsf|bsr|popcnt|lzcnt|tzcnt)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.kasm",
+          "match": "\\b0x[0-9A-Fa-f]+\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.kasm",
+          "match": "\\b-?[0-9]+\\b"
+        }
+      ]
+    }
+  }
+}

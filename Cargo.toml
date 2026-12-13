@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kproof-spec",
+    "crates/kproof-verify",
+    "crates/kproof-encode",
+    "crates/kproof-lang",
+    "crates/kproof-exec",
+    "crates/kproof-store",
+    "crates/kproof-runtime",
+    "crates/kproof-ffi",
+    "crates/kproof-cli",
+    "crates/kproof-qa",
+]
+
+[workspace.package]
+version = "0.19.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/thepixelmarauder-lang/kproof"
+readme = "README.md"
+keywords = ["simd", "avx512", "avx2", "verifier", "jit"]
+categories = ["compilers", "science", "cryptography"]
+
+[workspace.dependencies]
+kproof-spec = { version = "0.19.0", path = "crates/kproof-spec" }
+kproof-verify = { version = "0.19.0", path = "crates/kproof-verify" }
+kproof-encode = { version = "0.19.0", path = "crates/kproof-encode" }
+kproof-lang = { version = "0.19.0", path = "crates/kproof-lang" }
+kproof-exec = { version = "0.19.0", path = "crates/kproof-exec" }
+kproof-store = { version = "0.19.0", path = "crates/kproof-store" }
+kproof-runtime = { version = "0.19.0", path = "crates/kproof-runtime" }
+kproof-ffi = { version = "0.19.0", path = "crates/kproof-ffi" }
+
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"

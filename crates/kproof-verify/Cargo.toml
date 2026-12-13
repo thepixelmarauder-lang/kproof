@@ -1,0 +1,24 @@
+[package]
+name = "kproof-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust static machine-code verifier proving bounds, provenance, ABI preservation, CPUID gating, and bounded termination (#![forbid(unsafe_code)])."
+
+[features]
+default = ["aarch64"]
+aarch64 = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dependencies]
+kproof-spec.workspace = true
+iced-x86.workspace = true
+
+[dev-dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "encoder", "code_asm", "intel", "instr_info", "op_code_info"] }

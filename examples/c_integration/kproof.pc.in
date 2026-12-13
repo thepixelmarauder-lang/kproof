@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: kproof
+Description: Statically verified native x86-64 & AArch64 SIMD kernel engine (locked TCB kproof-policy-v0.15.0, ABI v18)
+Version: 0.19.0
+Libs: -L${libdir} -lkproof_ffi
+Libs.private: -lm -ldl -lpthread
+Cflags: -I${includedir}

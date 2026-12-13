@@ -1,0 +1,122 @@
+"""
+kproof — Zero-Copy, Statically Verified Native AVX-512 / AVX2 Micro-Kernels for Python & NumPy.
+
+Every kernel (whether written with @kproof.kernel, .kp DSL, or raw .kasm assembly) is compiled
+in < 2 ms and independently verified by the pure-Rust #![forbid(unsafe_code)] TCB (kproof-verify)
+for memory safety, bounds, pointer provenance, ABI preservation, and loop termination BEFORE a
+single byte enters executable W^X memory.
+"""
+
+from __future__ import annotations
+
+from ._ffi import (
+    AuthorError,
+    CompilerLimitError,
+    ERROR_OWNERS,
+    EXEC_FLAG_FLUSH_DENORMALS,
+    EXEC_FLAG_STRICT_UNTRUSTED,
+    EXPECTED_ABI_VERSION,
+    EXPECTED_EXT_ABI_VERSION,
+    HostPolicyError,
+    KernelCertificate,
+    KproofError,
+    LenType,
+    PreconditionError,
+    ProofError,
+    TIER_MAP,
+    VerificationError,
+    _FastKernelBase,
+    _KPROOF_EXT,
+    _KproofBatchJob,
+    _KproofBufferDesc,
+    _KproofExecOpts,
+    _get_lib,
+    __version__,
+    classify_error_owner,
+    doctor,
+    f32,
+    f64,
+    find_library,
+    is_x86_64,
+    len_t,
+    mut_f32,
+    mut_f64,
+    mut_u32,
+    mut_u8,
+    pool_stats,
+    ro_f32,
+    scalar_f32,
+    set_workers,
+    u32,
+    u8,
+    workers,
+)
+from ._marshal import (
+    _detect_pure_compact,
+    _detect_pure_elementwise_param,
+    _detect_pure_reduce_op,
+    _working_set_bucket,
+    alloc_staggered,
+)
+from ._kernel import FallbackKernel, VerifiedKernel
+from ._compile import (
+    _atomic_write_text,
+    _is_link_or_junction,
+    _read_regular_text_bounded,
+    compile_kasm,
+    compile_kproof,
+    compile_untrusted,
+    load_bundle_json,
+    load_verified,
+    lower_untrusted_python,
+)
+from ._lower import kernel
+from ._verify_ux import check_parity, diagnose, extract_source_thresholds
+
+__all__ = [
+    "__version__",
+    "EXPECTED_ABI_VERSION",
+    "EXPECTED_EXT_ABI_VERSION",
+    "ERROR_OWNERS",
+    "KproofError",
+    "AuthorError",
+    "CompilerLimitError",
+    "HostPolicyError",
+    "VerificationError",
+    "ProofError",
+    "PreconditionError",
+    "classify_error_owner",
+    "KernelCertificate",
+    "EXEC_FLAG_FLUSH_DENORMALS",
+    "EXEC_FLAG_STRICT_UNTRUSTED",
+    "VerifiedKernel",
+    "FallbackKernel",
+    "f32",
+    "ro_f32",
+    "mut_f32",
+    "u32",
+    "mut_u32",
+    "f64",
+    "mut_f64",
+    "u8",
+    "mut_u8",
+    "len_t",
+    "scalar_f32",
+    "is_x86_64",
+    "doctor",
+    "set_workers",
+    "workers",
+    "pool_stats",
+    "check_parity",
+    "diagnose",
+    "extract_source_thresholds",
+    "alloc_staggered",
+    "compile_kasm",
+    "compile_kproof",
+    "compile_untrusted",
+    "lower_untrusted_python",
+    "load_bundle_json",
+    "load_verified",
+    "kernel",
+    "find_library",
+]

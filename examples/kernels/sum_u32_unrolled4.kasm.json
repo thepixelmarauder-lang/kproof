@@ -1,0 +1,89 @@
+{
+  "contract": {
+    "name": "sum_u32_unrolled4",
+    "abi": "Win64",
+    "params": [
+      { "name": "ptr", "kind": { "type": "Ptr", "region": "r0" } },
+      { "name": "len", "kind": { "type": "Scalar", "bits": 64, "min_u64": 0, "max_u64": 1073741824 } }
+    ],
+    "regions": [
+      { "id": "r0", "perm": "ReadOnly", "elem_size": 4, "len_param": "len" }
+    ],
+    "returns": { "type": "Scalar", "bits": 64 }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        { "op": "XorZero", "reg": "rax" },
+        { "op": "XorZero", "reg": "r10" },
+        { "op": "XorZero", "reg": "r8" },
+        { "op": "CmpImm64", "lhs": "rdx", "imm": 4 },
+        { "op": "Jcc", "cond": "b", "target": "tail_hdr" },
+        { "op": "Lea64", "dst": "r9", "mem": { "base": "rdx", "disp": -3 } }
+      ]
+    },
+    {
+      "label": "unroll_hdr",
+      "invariant": {
+        "regs": {
+          "rax": { "kind": "Scalar" },
+          "r10": { "kind": "Scalar" },
+          "rcx": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "rdx": { "kind": "EqParam", "param": "len" },
+          "r8": { "kind": "Scalar" },
+          "r9": { "kind": "EqParamSub", "param": "len", "delta": 3 }
+        },
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r8", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r8" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r8", "rhs": "r9" },
+        { "op": "Jcc", "cond": "ae", "target": "tail_hdr" },
+        { "op": "LoadU32", "dst": "r11", "mem": { "base": "rcx", "index": ["r8", 4], "disp": 0 } },
+        { "op": "Add64", "dst": "rax", "src": "r11" },
+        { "op": "LoadU32", "dst": "r11", "mem": { "base": "rcx", "index": ["r8", 4], "disp": 4 } },
+        { "op": "Add64", "dst": "r10", "src": "r11" },
+        { "op": "LoadU32", "dst": "r11", "mem": { "base": "rcx", "index": ["r8", 4], "disp": 8 } },
+        { "op": "Add64", "dst": "rax", "src": "r11" },
+        { "op": "LoadU32", "dst": "r11", "mem": { "base": "rcx", "index": ["r8", 4], "disp": 12 } },
+        { "op": "Add64", "dst": "r10", "src": "r11" },
+        { "op": "AddImm64", "dst": "r8", "imm": 4 },
+        { "op": "Jmp", "target": "unroll_hdr" }
+      ]
+    },
+    {
+      "label": "tail_hdr",
+      "invariant": {
+        "regs": {
+          "rax": { "kind": "Scalar" },
+          "r10": { "kind": "Scalar" },
+          "rcx": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "rdx": { "kind": "EqParam", "param": "len" },
+          "r8": { "kind": "Scalar" }
+        },
+        "facts": [
+          { "rel": "RegLeParam", "reg": "r8", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "r8" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "r8", "rhs": "rdx" },
+        { "op": "Jcc", "cond": "ae", "target": "done" },
+        { "op": "LoadU32", "dst": "r11", "mem": { "base": "rcx", "index": ["r8", 4], "disp": 0 } },
+        { "op": "Add64", "dst": "rax", "src": "r11" },
+        { "op": "AddImm64", "dst": "r8", "imm": 1 },
+        { "op": "Jmp", "target": "tail_hdr" }
+      ]
+    },
+    {
+      "label": "done",
+      "insns": [
+        { "op": "Add64", "dst": "rax", "src": "r10" },
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

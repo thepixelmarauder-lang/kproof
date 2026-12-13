@@ -1,0 +1,106 @@
+{
+  "contract": {
+    "name": "sum_u32_avx512_portable",
+    "abi": "Win64",
+    "required_features": ["Avx2", "Avx512F"],
+    "params": [
+      { "name": "ptr", "kind": { "type": "Ptr", "region": "r0" } },
+      { "name": "len", "kind": { "type": "Scalar", "bits": 64, "min_u64": 0, "max_u64": 1073741824 } }
+    ],
+    "regions": [
+      { "id": "r0", "perm": "ReadOnly", "elem_size": 4, "len_param": "len" }
+    ],
+    "returns": { "type": "Scalar", "bits": 64 }
+  },
+  "blocks": [
+    {
+      "label": "entry",
+      "insns": [
+        { "op": "XorZero", "reg": "ret0" },
+        { "op": "XorZero", "reg": "tmp2" },
+        { "op": "CmpImm64", "lhs": "arg1", "imm": 32 },
+        { "op": "Jcc", "cond": "b", "target": "tail_hdr" },
+        { "op": "VecZero", "width": "W512", "dst": 0 },
+        { "op": "VecZero", "width": "W512", "dst": 1 },
+        { "op": "VecZero", "width": "W512", "dst": 2 },
+        { "op": "VecZero", "width": "W512", "dst": 3 },
+        { "op": "Lea64", "dst": "tmp3", "mem": { "base": "arg1", "disp": -31 } }
+      ]
+    },
+    {
+      "label": "vec_hdr",
+      "invariant": {
+        "regs": {
+          "arg0": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "arg1": { "kind": "EqParam", "param": "len" },
+          "tmp2": { "kind": "Scalar" },
+          "tmp3": { "kind": "EqParamSub", "param": "len", "delta": 31 }
+        },
+        "vec_regs": [0, 1, 2, 3],
+        "facts": [
+          { "rel": "RegLeParam", "reg": "tmp2", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "tmp2" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "tmp2", "rhs": "tmp3" },
+        { "op": "Jcc", "cond": "ae", "target": "reduce" },
+        { "op": "VpmovzxdqLoad", "width": "W512", "dst": 16, "mem": { "base": "arg0", "index": ["tmp2", 4], "disp": 0 } },
+        { "op": "Vpaddq", "width": "W512", "dst": 0, "src1": 0, "src2": 16 },
+        { "op": "VpmovzxdqLoad", "width": "W512", "dst": 17, "mem": { "base": "arg0", "index": ["tmp2", 4], "disp": 32 } },
+        { "op": "Vpaddq", "width": "W512", "dst": 1, "src1": 1, "src2": 17 },
+        { "op": "VpmovzxdqLoad", "width": "W512", "dst": 18, "mem": { "base": "arg0", "index": ["tmp2", 4], "disp": 64 } },
+        { "op": "Vpaddq", "width": "W512", "dst": 2, "src1": 2, "src2": 18 },
+        { "op": "VpmovzxdqLoad", "width": "W512", "dst": 19, "mem": { "base": "arg0", "index": ["tmp2", 4], "disp": 96 } },
+        { "op": "Vpaddq", "width": "W512", "dst": 3, "src1": 3, "src2": 19 },
+        { "op": "AddImm64", "dst": "tmp2", "imm": 32 },
+        { "op": "Jmp", "target": "vec_hdr" }
+      ]
+    },
+    {
+      "label": "reduce",
+      "insns": [
+        { "op": "Vpaddq", "width": "W512", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "Vpaddq", "width": "W512", "dst": 2, "src1": 2, "src2": 3 },
+        { "op": "Vpaddq", "width": "W512", "dst": 0, "src1": 0, "src2": 2 },
+        { "op": "Vextracti64x4", "dst": 1, "src": 0, "imm": 1 },
+        { "op": "Vpaddq", "width": "W256", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "Vextracti128", "dst": 1, "src": 0, "imm": 1 },
+        { "op": "Vpaddq", "width": "W128", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "Vpsrldq", "width": "W128", "dst": 1, "src": 0, "imm": 8 },
+        { "op": "Vpaddq", "width": "W128", "dst": 0, "src1": 0, "src2": 1 },
+        { "op": "VmovqToGpr", "dst": "ret0", "src": 0 },
+        { "op": "Vzeroupper" }
+      ]
+    },
+    {
+      "label": "tail_hdr",
+      "invariant": {
+        "regs": {
+          "ret0": { "kind": "Scalar" },
+          "arg0": { "kind": "PtrConst", "region": "r0", "offset_bytes": 0 },
+          "arg1": { "kind": "EqParam", "param": "len" },
+          "tmp2": { "kind": "Scalar" }
+        },
+        "facts": [
+          { "rel": "RegLeParam", "reg": "tmp2", "param": "len" }
+        ],
+        "variant": { "kind": "ParamMinusReg", "param": "len", "reg": "tmp2" }
+      },
+      "insns": [
+        { "op": "Cmp64", "lhs": "tmp2", "rhs": "arg1" },
+        { "op": "Jcc", "cond": "ae", "target": "done" },
+        { "op": "LoadU32", "dst": "tmp0", "mem": { "base": "arg0", "index": ["tmp2", 4], "disp": 0 } },
+        { "op": "Add64", "dst": "ret0", "src": "tmp0" },
+        { "op": "AddImm64", "dst": "tmp2", "imm": 1 },
+        { "op": "Jmp", "target": "tail_hdr" }
+      ]
+    },
+    {
+      "label": "done",
+      "insns": [
+        { "op": "Ret" }
+      ]
+    }
+  ]
+}

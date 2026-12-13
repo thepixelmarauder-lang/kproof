@@ -1,0 +1,66 @@
+{
+  "kproof elementwise map kernel": {
+    "prefix": "kp-map",
+    "description": "Verified elementwise f32 SIMD kernel",
+    "body": [
+      "kernel ${1:scale_bias}(x: f32[n], out: mut f32[n], scale: f32, bias: f32, n: len) {",
+      "    for i in 0..n {",
+      "        out[i] = x[i] * scale + bias;",
+      "    }",
+      "}"
+    ]
+  },
+  "kproof f64 guarded reduction kernel": {
+    "prefix": "kp-reduce",
+    "description": "Verified multi-core f64 guarded sum reduction kernel",
+    "body": [
+      "kernel ${1:filtered_sum}(valid: u8[n], price: f64[n], qty: f64[n], min_price: f64, n: len) -> f64 {",
+      "    let mut acc = 0.0;",
+      "    for i in 0..n {",
+      "        if valid[i] == 1 && price[i] >= min_price {",
+      "            acc = acc + price[i] * qty[i];",
+      "        }",
+      "    }",
+      "    return acc;",
+      "}"
+    ]
+  },
+  "kproof stream compaction kernel": {
+    "prefix": "kp-compact",
+    "description": "Verified branchless SIMD stream compaction kernel",
+    "body": [
+      "kernel ${1:filter_gt}(x: f32[n], out: mut f32[n], thresh: f32, n: len) -> u64 {",
+      "    for i in 0..n {",
+      "        if x[i] > thresh {",
+      "            emit(out, x[i]);",
+      "        }",
+      "    }",
+      "}"
+    ]
+  },
+  "kproof helper function + bounded early-exit loop": {
+    "prefix": "kp-helper-break",
+    "description": "Pure scalar helper fn + constant unrolled loop with branchless SIMD break",
+    "body": [
+      "fn ${1:newton_step}(g: f32, v: f32) -> f32 {",
+      "    return 0.5 * (g + v / g);",
+      "}",
+      "",
+      "kernel ${2:approx_sqrt}(x: f32[n], out: mut f32[n], n: len) {",
+      "    for i in 0..n {",
+      "        let v = x[i];",
+      "        let mut g = 1.0;",
+      "        for _step in 0..12 {",
+      "            let nxt = ${1:newton_step}(g, v);",
+      "            if abs(nxt - g) < 1e-6 {",
+      "                g = nxt;",
+      "                break;",
+      "            }",
+      "            g = nxt;",
+      "        }",
+      "        out[i] = g;",
+      "    }",
+      "}"
+    ]
+  }
+}
